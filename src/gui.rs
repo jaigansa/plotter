@@ -1,15 +1,17 @@
 use eframe::egui::{self, Color32, Pos2, Stroke, Vec2};
+#[cfg(feature = "eguidev")]
+use eguidev::DevMcp;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{channel, Receiver, Sender};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use crate::blade_offset::BladeCompensator;
 use crate::cut_validation;
 use crate::device::{list_ports, DetectedPort, FlowControlMode, RedsailDevice};
-use crate::hpgl::{mm_to_plotter, CutterSettings, HpglBuilder};
+use crate::hpgl::{mm_to_plotter, HpglBuilder};
 use crate::svg_parser::{parse_svg, SvgDocument, SvgGroupItem, SvgPathItem};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -25,6 +27,471 @@ impl CanvasOriginCorner {
             CanvasOriginCorner::BottomLeft => "Origin: Bottom-Left (CAD Standard)",
             CanvasOriginCorner::BottomRight => "Origin: Bottom-Right (Machine Standard)",
             CanvasOriginCorner::TopLeft => "Origin: Top-Left (Screen Standard)",
+        }
+    }
+
+    pub fn short_name(self) -> &'static str {
+        match self {
+            CanvasOriginCorner::BottomLeft => "Origin: Bottom-Left",
+            CanvasOriginCorner::BottomRight => "Origin: Bottom-Right",
+            CanvasOriginCorner::TopLeft => "Origin: Top-Left",
+        }
+    }
+}
+
+/// Interface brightness: four fixed levels that never follow the system.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Brightness {
+    Dark,
+    #[default]
+    MediumDark,
+    MediumLight,
+    Light,
+}
+
+impl Brightness {
+    pub const ALL: [Brightness; 4] = [
+        Brightness::Dark,
+        Brightness::MediumDark,
+        Brightness::MediumLight,
+        Brightness::Light,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Brightness::Dark => "Dark",
+            Brightness::MediumDark => "Medium Dark",
+            Brightness::MediumLight => "Medium Light",
+            Brightness::Light => "Light",
+        }
+    }
+
+    pub fn short_label(self) -> &'static str {
+        match self {
+            Brightness::Dark => "Dark",
+            Brightness::MediumDark => "Med Dark",
+            Brightness::MediumLight => "Med Light",
+            Brightness::Light => "Light",
+        }
+    }
+
+    pub fn is_dark(self) -> bool {
+        matches!(self, Brightness::Dark | Brightness::MediumDark)
+    }
+}
+
+/// Interface accent color: the one color for what is on, chosen or focused.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Accent {
+    #[default]
+    Coral,
+    Blue,
+    Violet,
+    Green,
+    Amber,
+    Pink,
+}
+
+impl Accent {
+    pub const ALL: [Accent; 6] = [
+        Accent::Coral,
+        Accent::Blue,
+        Accent::Violet,
+        Accent::Green,
+        Accent::Amber,
+        Accent::Pink,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Accent::Coral => "Coral",
+            Accent::Blue => "Blue",
+            Accent::Violet => "Violet",
+            Accent::Green => "Green",
+            Accent::Amber => "Amber",
+            Accent::Pink => "Pink",
+        }
+    }
+
+    /// The accent's seed colour (`0xRRGGBB`) on dark panels.
+    fn seed_hex(self) -> u32 {
+        match self {
+            Accent::Coral => 0xf06a52,
+            Accent::Blue => 0x5b96ff,
+            Accent::Violet => 0xa98bff,
+            Accent::Green => 0x3fcf8e,
+            Accent::Amber => 0xf5b544,
+            Accent::Pink => 0xf36aa3,
+        }
+    }
+
+    pub fn color(self) -> Color32 {
+        let h = self.seed_hex();
+        Color32::from_rgb((h >> 16) as u8, (h >> 8) as u8, h as u8)
+    }
+
+    /// Slightly deeper accent for high-contrast rendering on light drafting surfaces.
+    pub fn light_surface_color(self) -> Color32 {
+        match self {
+            Accent::Coral => Color32::from_rgb(194, 52, 30),
+            Accent::Blue => Color32::from_rgb(37, 99, 235),
+            Accent::Violet => Color32::from_rgb(109, 40, 217),
+            Accent::Green => Color32::from_rgb(4, 120, 87),
+            Accent::Amber => Color32::from_rgb(168, 72, 6),
+            Accent::Pink => Color32::from_rgb(190, 24, 93),
+        }
+    }
+}
+
+/// Screen mode: how much of the chrome shows around the canvas.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[allow(dead_code)]
+pub enum ScreenMode {
+    #[default]
+    Normal,          // Full chrome: panels, header, status bar
+    FullScreenMenu,  // Canvas fills screen, menu bar stays
+    FullScreen,      // Canvas fills everything
+    Presentation,    // Active artboard on whole screen, no chrome
+}
+
+impl ScreenMode {
+    pub const ALL: [ScreenMode; 4] = [
+        ScreenMode::Normal,
+        ScreenMode::FullScreenMenu,
+        ScreenMode::FullScreen,
+        ScreenMode::Presentation,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            ScreenMode::Normal => "Normal",
+            ScreenMode::FullScreenMenu => "Full Screen with Menu",
+            ScreenMode::FullScreen => "Full Screen",
+            ScreenMode::Presentation => "Presentation",
+        }
+    }
+}
+
+/// Active tab in the left Design & Cut Studio panel.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+enum StudioTab {
+    #[default]
+    Design,
+    Cut,
+}
+
+/// WYSIWYG design rotation applied identically to both Canvas preview and Machine cut.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+enum DesignRotation {
+    #[default]
+    Deg0,
+    Deg90,
+    Deg180,
+    Deg270,
+}
+
+impl DesignRotation {
+    const ALL: [DesignRotation; 4] = [
+        DesignRotation::Deg0,
+        DesignRotation::Deg90,
+        DesignRotation::Deg180,
+        DesignRotation::Deg270,
+    ];
+
+    fn label(self) -> &'static str {
+        match self {
+            DesignRotation::Deg0 => "0°",
+            DesignRotation::Deg90 => "90°",
+            DesignRotation::Deg180 => "180°",
+            DesignRotation::Deg270 => "270°",
+        }
+    }
+}
+
+/// Compute WCAG relative luminance (0.0 ..= 1.0) for an sRGB Color32.
+fn relative_luminance(c: Color32) -> f32 {
+    let lin = |channel: u8| -> f32 {
+        let v = channel as f32 / 255.0;
+        if v <= 0.03928 {
+            v / 12.92
+        } else {
+            ((v + 0.055) / 1.055).powf(2.4)
+        }
+    };
+    0.2126 * lin(c.r()) + 0.7152 * lin(c.g()) + 0.0722 * lin(c.b())
+}
+
+/// Choose crisp high-contrast foreground text (white or deep slate) for any fill color.
+fn contrast_text_on(bg: Color32) -> Color32 {
+    let l_bg = relative_luminance(bg);
+    let contrast_white = (1.0 + 0.05) / (l_bg + 0.05);
+    let dark_ink = Color32::from_rgb(15, 23, 42);
+    let l_dark = relative_luminance(dark_ink);
+    let contrast_dark = (l_bg + 0.05) / (l_dark + 0.05);
+    if contrast_dark > contrast_white {
+        dark_ink
+    } else {
+        Color32::WHITE
+    }
+}
+
+/// Semantic color tokens derived from `(Brightness, Accent)`.
+#[derive(Debug, Clone, Copy)]
+struct ThemePalette {
+    dark: bool,
+    panel_bg: Color32,
+    window_bg: Color32,
+    header_bg: Color32,
+    toolbar_bg: Color32,
+    card_bg: Color32,
+    card_stroke: Color32,
+    sub_surface_bg: Color32,
+    divider: Color32,
+    text_primary: Color32,
+    text_secondary: Color32,
+    text_muted: Color32,
+    accent: Color32,
+    accent_soft: Color32,
+    on_accent: Color32,
+    success: Color32,
+    success_bg: Color32,
+    warning: Color32,
+    warning_bg: Color32,
+    danger: Color32,
+    danger_bg: Color32,
+    info: Color32,
+    canvas_bg: Color32,
+    grid_minor: Color32,
+    grid_major: Color32,
+    path_active: Color32,
+    path_inactive: Color32,
+    weeding_box: Color32,
+    origin_color: Color32,
+    axis_x: Color32,
+    axis_y: Color32,
+    ruler_bg: Color32,
+    ruler_corner_bg: Color32,
+    ruler_border: Color32,
+    ruler_tick_major: Color32,
+    ruler_tick_mid: Color32,
+    ruler_tick_minor: Color32,
+    ruler_text: Color32,
+    hud_bg: Color32,
+    hud_border: Color32,
+    scrim: Color32,
+    layer_tag: Color32,
+    group_tag: Color32,
+}
+
+impl ThemePalette {
+    fn from(brightness: Brightness, accent_choice: Accent) -> Self {
+        let dark = brightness.is_dark();
+        let accent = if dark {
+            accent_choice.color()
+        } else {
+            accent_choice.light_surface_color()
+        };
+        let on_accent = contrast_text_on(accent);
+        let accent_soft = Color32::from_rgba_unmultiplied(
+            accent.r(),
+            accent.g(),
+            accent.b(),
+            if dark { 38 } else { 28 },
+        );
+
+        let weeding_box = if accent_choice == Accent::Amber {
+            if dark {
+                Color32::from_rgb(192, 132, 252)
+            } else {
+                Color32::from_rgb(147, 51, 234)
+            }
+        } else if dark {
+            Color32::from_rgb(245, 158, 11)
+        } else {
+            Color32::from_rgb(217, 119, 6)
+        };
+
+        match brightness {
+            Brightness::Dark => Self {
+                dark: true,
+                panel_bg: Color32::from_rgb(15, 17, 23),
+                window_bg: Color32::from_rgb(20, 23, 31),
+                header_bg: Color32::from_rgb(12, 14, 19),
+                toolbar_bg: Color32::from_rgb(17, 20, 27),
+                card_bg: Color32::from_rgb(22, 25, 34),
+                card_stroke: Color32::from_rgb(38, 43, 58),
+                sub_surface_bg: Color32::from_rgb(11, 13, 18),
+                divider: Color32::from_rgb(34, 39, 52),
+                text_primary: Color32::from_rgb(236, 240, 248),
+                text_secondary: Color32::from_rgb(168, 178, 198),
+                text_muted: Color32::from_rgb(118, 128, 150),
+                accent,
+                accent_soft,
+                on_accent,
+                success: Color32::from_rgb(52, 211, 153),
+                success_bg: Color32::from_rgb(16, 46, 35),
+                warning: Color32::from_rgb(251, 191, 36),
+                warning_bg: Color32::from_rgb(50, 38, 16),
+                danger: Color32::from_rgb(248, 113, 113),
+                danger_bg: Color32::from_rgb(54, 20, 24),
+                info: Color32::from_rgb(96, 165, 250),
+                canvas_bg: Color32::from_rgb(13, 15, 20),
+                grid_minor: Color32::from_rgb(24, 27, 37),
+                grid_major: Color32::from_rgb(38, 43, 58),
+                path_active: accent,
+                path_inactive: Color32::from_rgb(68, 75, 94),
+                weeding_box,
+                origin_color: Color32::from_rgb(239, 68, 68),
+                axis_x: Color32::from_rgb(248, 113, 113),
+                axis_y: Color32::from_rgb(74, 222, 128),
+                ruler_bg: Color32::from_rgb(19, 22, 30),
+                ruler_corner_bg: Color32::from_rgb(26, 30, 41),
+                ruler_border: Color32::from_rgb(44, 50, 68),
+                ruler_tick_major: Color32::from_rgb(168, 182, 208),
+                ruler_tick_mid: Color32::from_rgb(108, 118, 142),
+                ruler_tick_minor: Color32::from_rgb(66, 74, 94),
+                ruler_text: Color32::from_rgb(176, 190, 214),
+                hud_bg: Color32::from_rgba_unmultiplied(16, 19, 27, 228),
+                hud_border: Color32::from_rgb(44, 50, 68),
+                scrim: Color32::from_rgba_unmultiplied(6, 8, 12, 175),
+                layer_tag: Color32::from_rgb(96, 165, 250),
+                group_tag: Color32::from_rgb(251, 191, 36),
+            },
+            Brightness::MediumDark => Self {
+                dark: true,
+                panel_bg: Color32::from_rgb(26, 29, 38),
+                window_bg: Color32::from_rgb(32, 36, 48),
+                header_bg: Color32::from_rgb(21, 24, 32),
+                toolbar_bg: Color32::from_rgb(28, 32, 42),
+                card_bg: Color32::from_rgb(35, 39, 52),
+                card_stroke: Color32::from_rgb(54, 60, 78),
+                sub_surface_bg: Color32::from_rgb(20, 23, 31),
+                divider: Color32::from_rgb(48, 54, 70),
+                text_primary: Color32::from_rgb(240, 244, 252),
+                text_secondary: Color32::from_rgb(180, 190, 210),
+                text_muted: Color32::from_rgb(134, 145, 168),
+                accent,
+                accent_soft,
+                on_accent,
+                success: Color32::from_rgb(52, 211, 153),
+                success_bg: Color32::from_rgb(20, 54, 42),
+                warning: Color32::from_rgb(251, 191, 36),
+                warning_bg: Color32::from_rgb(58, 44, 20),
+                danger: Color32::from_rgb(248, 113, 113),
+                danger_bg: Color32::from_rgb(62, 24, 28),
+                info: Color32::from_rgb(96, 165, 250),
+                canvas_bg: Color32::from_rgb(20, 22, 30),
+                grid_minor: Color32::from_rgb(31, 35, 48),
+                grid_major: Color32::from_rgb(48, 54, 72),
+                path_active: accent,
+                path_inactive: Color32::from_rgb(84, 92, 114),
+                weeding_box,
+                origin_color: Color32::from_rgb(239, 68, 68),
+                axis_x: Color32::from_rgb(248, 113, 113),
+                axis_y: Color32::from_rgb(74, 222, 128),
+                ruler_bg: Color32::from_rgb(26, 29, 39),
+                ruler_corner_bg: Color32::from_rgb(34, 38, 52),
+                ruler_border: Color32::from_rgb(56, 63, 84),
+                ruler_tick_major: Color32::from_rgb(184, 196, 220),
+                ruler_tick_mid: Color32::from_rgb(122, 134, 158),
+                ruler_tick_minor: Color32::from_rgb(76, 84, 106),
+                ruler_text: Color32::from_rgb(192, 204, 226),
+                hud_bg: Color32::from_rgba_unmultiplied(24, 27, 36, 228),
+                hud_border: Color32::from_rgb(56, 63, 84),
+                scrim: Color32::from_rgba_unmultiplied(8, 10, 15, 170),
+                layer_tag: Color32::from_rgb(96, 165, 250),
+                group_tag: Color32::from_rgb(251, 191, 36),
+            },
+            Brightness::MediumLight => Self {
+                dark: false,
+                panel_bg: Color32::from_rgb(236, 239, 246),
+                window_bg: Color32::from_rgb(247, 249, 253),
+                header_bg: Color32::from_rgb(227, 232, 241),
+                toolbar_bg: Color32::from_rgb(241, 244, 250),
+                card_bg: Color32::from_rgb(248, 250, 254),
+                card_stroke: Color32::from_rgb(203, 211, 225),
+                sub_surface_bg: Color32::from_rgb(228, 233, 243),
+                divider: Color32::from_rgb(210, 217, 230),
+                text_primary: Color32::from_rgb(15, 23, 42),
+                text_secondary: Color32::from_rgb(51, 65, 85),
+                text_muted: Color32::from_rgb(100, 116, 139),
+                accent,
+                accent_soft,
+                on_accent,
+                success: Color32::from_rgb(5, 150, 105),
+                success_bg: Color32::from_rgb(209, 250, 229),
+                warning: Color32::from_rgb(180, 83, 9),
+                warning_bg: Color32::from_rgb(254, 243, 199),
+                danger: Color32::from_rgb(220, 38, 38),
+                danger_bg: Color32::from_rgb(254, 226, 226),
+                info: Color32::from_rgb(37, 99, 235),
+                canvas_bg: Color32::from_rgb(244, 247, 252),
+                grid_minor: Color32::from_rgb(228, 234, 244),
+                grid_major: Color32::from_rgb(203, 213, 225),
+                path_active: accent,
+                path_inactive: Color32::from_rgb(148, 163, 184),
+                weeding_box,
+                origin_color: Color32::from_rgb(220, 38, 38),
+                axis_x: Color32::from_rgb(220, 38, 38),
+                axis_y: Color32::from_rgb(22, 163, 74),
+                ruler_bg: Color32::from_rgb(232, 236, 244),
+                ruler_corner_bg: Color32::from_rgb(222, 227, 238),
+                ruler_border: Color32::from_rgb(194, 203, 219),
+                ruler_tick_major: Color32::from_rgb(51, 65, 85),
+                ruler_tick_mid: Color32::from_rgb(100, 116, 139),
+                ruler_tick_minor: Color32::from_rgb(160, 172, 190),
+                ruler_text: Color32::from_rgb(51, 65, 85),
+                hud_bg: Color32::from_rgba_unmultiplied(255, 255, 255, 235),
+                hud_border: Color32::from_rgb(194, 203, 219),
+                scrim: Color32::from_rgba_unmultiplied(15, 23, 42, 115),
+                layer_tag: Color32::from_rgb(37, 99, 235),
+                group_tag: Color32::from_rgb(180, 83, 9),
+            },
+            Brightness::Light => Self {
+                dark: false,
+                panel_bg: Color32::from_rgb(247, 248, 252),
+                window_bg: Color32::from_rgb(255, 255, 255),
+                header_bg: Color32::from_rgb(241, 244, 249),
+                toolbar_bg: Color32::from_rgb(248, 250, 253),
+                card_bg: Color32::from_rgb(255, 255, 255),
+                card_stroke: Color32::from_rgb(220, 226, 236),
+                sub_surface_bg: Color32::from_rgb(241, 245, 249),
+                divider: Color32::from_rgb(226, 232, 240),
+                text_primary: Color32::from_rgb(15, 23, 42),
+                text_secondary: Color32::from_rgb(71, 85, 105),
+                text_muted: Color32::from_rgb(100, 116, 139),
+                accent,
+                accent_soft,
+                on_accent,
+                success: Color32::from_rgb(5, 150, 105),
+                success_bg: Color32::from_rgb(209, 250, 229),
+                warning: Color32::from_rgb(180, 83, 9),
+                warning_bg: Color32::from_rgb(254, 243, 199),
+                danger: Color32::from_rgb(220, 38, 38),
+                danger_bg: Color32::from_rgb(254, 226, 226),
+                info: Color32::from_rgb(37, 99, 235),
+                canvas_bg: Color32::from_rgb(252, 253, 255),
+                grid_minor: Color32::from_rgb(238, 242, 248),
+                grid_major: Color32::from_rgb(216, 224, 236),
+                path_active: accent,
+                path_inactive: Color32::from_rgb(148, 163, 184),
+                weeding_box,
+                origin_color: Color32::from_rgb(220, 38, 38),
+                axis_x: Color32::from_rgb(220, 38, 38),
+                axis_y: Color32::from_rgb(22, 163, 74),
+                ruler_bg: Color32::from_rgb(243, 246, 251),
+                ruler_corner_bg: Color32::from_rgb(233, 238, 246),
+                ruler_border: Color32::from_rgb(208, 216, 229),
+                ruler_tick_major: Color32::from_rgb(51, 65, 85),
+                ruler_tick_mid: Color32::from_rgb(100, 116, 139),
+                ruler_tick_minor: Color32::from_rgb(175, 185, 200),
+                ruler_text: Color32::from_rgb(51, 65, 85),
+                hud_bg: Color32::from_rgba_unmultiplied(255, 255, 255, 240),
+                hud_border: Color32::from_rgb(208, 216, 229),
+                scrim: Color32::from_rgba_unmultiplied(15, 23, 42, 100),
+                layer_tag: Color32::from_rgb(37, 99, 235),
+                group_tag: Color32::from_rgb(180, 83, 9),
+            },
         }
     }
 }
@@ -117,16 +584,21 @@ pub struct TransformedOutput {
     pub inactive_paths: Vec<Vec<kurbo::Point>>,
     pub weeding_box: Option<Vec<kurbo::Point>>,
     #[allow(dead_code)]
-    pub bounds: (f64, f64, f64, f64),
-    #[allow(dead_code)]
     pub active_bounds: (f64, f64, f64, f64),
+}
+
+struct TestBoxPlan {
+    hpgl: String,
+    width_mm: f64,
+    height_mm: f64,
+    bounds: (f64, f64, f64, f64),
 }
 
 pub enum SerialCommand {
     ExecuteHpgl {
         hpgl: String,
-        #[allow(dead_code)]
-        total_pts: usize,
+        machine_speed_mms: f64,
+        extra_curve_delay_ms: u64,
     },
     RawCommand {
         cmd: String,
@@ -138,6 +610,9 @@ pub enum SerialCommand {
         baud: u32,
         flow: FlowControlMode,
     },
+    /// Force-close the current serial device and reopen it.
+    /// Used when the device stops responding or the user clicks Reconnect.
+    Reconnect,
 }
 
 pub enum SerialResponse {
@@ -145,7 +620,20 @@ pub enum SerialResponse {
     CutProgress { sent: usize, total: usize },
     CutCompleted(bool),
     CommandCompleted,
+    PortConnected,
+    PortDisconnected,
     PortError(String),
+}
+
+fn send_serial_response(
+    tx: &Sender<SerialResponse>,
+    repaint_ctx: &OnceLock<egui::Context>,
+    resp: SerialResponse,
+) {
+    let _ = tx.send(resp);
+    if let Some(ctx) = repaint_ctx.get() {
+        ctx.request_repaint();
+    }
 }
 
 fn ensure_device<'a>(
@@ -154,18 +642,24 @@ fn ensure_device<'a>(
     baud: u32,
     flow: FlowControlMode,
     resp: &Sender<SerialResponse>,
+    repaint_ctx: &OnceLock<egui::Context>,
 ) -> Option<&'a mut RedsailDevice> {
     if port.is_empty() {
-        let _ = resp.send(SerialResponse::PortError("No serial port selected".to_string()));
+        send_serial_response(
+            resp,
+            repaint_ctx,
+            SerialResponse::PortError("No serial port selected".to_string()),
+        );
         return None;
     }
     if device.is_none() {
         match RedsailDevice::open(port, baud, flow) {
             Ok(dev) => {
                 *device = Some(dev);
+                send_serial_response(resp, repaint_ctx, SerialResponse::PortConnected);
             }
             Err(e) => {
-                let _ = resp.send(SerialResponse::PortError(e));
+                send_serial_response(resp, repaint_ctx, SerialResponse::PortError(e));
                 return None;
             }
         }
@@ -180,6 +674,7 @@ fn spawn_serial_worker(
     cmd_rx: Receiver<SerialCommand>,
     resp_tx: Sender<SerialResponse>,
     abort_flag: Arc<AtomicBool>,
+    repaint_ctx: Arc<OnceLock<egui::Context>>,
 ) {
     std::thread::spawn(move || {
         let mut active_device: Option<RedsailDevice> = None;
@@ -192,9 +687,28 @@ fn spawn_serial_worker(
                 SerialCommand::ConfigurePort { port, baud, flow } => {
                     if port != current_port || baud != current_baud || flow != current_flow {
                         active_device = None;
+                        send_serial_response(&resp_tx, &repaint_ctx, SerialResponse::PortDisconnected);
                         current_port = port;
                         current_baud = baud;
                         current_flow = flow;
+                    }
+                }
+                SerialCommand::Reconnect => {
+                    // Force-close the current device so the next operation reopens it.
+                    active_device = None;
+                    send_serial_response(&resp_tx, &repaint_ctx, SerialResponse::PortDisconnected);
+                    if !current_port.is_empty() {
+                        // Attempt to reopen immediately.
+                        if let Some(dev) = ensure_device(
+                            &mut active_device,
+                            &current_port,
+                            current_baud,
+                            current_flow,
+                            &resp_tx,
+                            &repaint_ctx,
+                        ) {
+                            let _ = dev; // device is now open; PortConnected already sent by ensure_device
+                        }
                     }
                 }
                 SerialCommand::RawCommand { cmd, description } => {
@@ -205,20 +719,34 @@ fn spawn_serial_worker(
                         current_baud,
                         current_flow,
                         &resp_tx,
+                        &repaint_ctx,
                     ) {
                         match dev.send_hpgl(&cmd) {
                             Ok(_) => {
-                                let _ = resp_tx.send(SerialResponse::Log(format!("[Machine] {}", description)));
-                                let _ = resp_tx.send(SerialResponse::CommandCompleted);
+                                send_serial_response(
+                                    &resp_tx,
+                                    &repaint_ctx,
+                                    SerialResponse::Log(format!("[Machine] {}", description)),
+                                );
+                                send_serial_response(&resp_tx, &repaint_ctx, SerialResponse::CommandCompleted);
                             }
                             Err(e) => {
                                 active_device = None;
-                                let _ = resp_tx.send(SerialResponse::PortError(format!("Command failed: {}", e)));
+                                send_serial_response(&resp_tx, &repaint_ctx, SerialResponse::PortDisconnected);
+                                send_serial_response(
+                                    &resp_tx,
+                                    &repaint_ctx,
+                                    SerialResponse::PortError(format!("Command failed: {}", e)),
+                                );
                             }
                         }
                     }
                 }
-                SerialCommand::ExecuteHpgl { hpgl, total_pts: _ } => {
+                SerialCommand::ExecuteHpgl {
+                    hpgl,
+                    machine_speed_mms,
+                    extra_curve_delay_ms,
+                } => {
                     abort_flag.store(false, Ordering::SeqCst);
                     let progress = Arc::new(AtomicUsize::new(0));
                     let total_bytes = hpgl.len();
@@ -229,10 +757,12 @@ fn spawn_serial_worker(
                         current_baud,
                         current_flow,
                         &resp_tx,
+                        &repaint_ctx,
                     ) {
                         let prog_clone = progress.clone();
                         let resp_clone = resp_tx.clone();
                         let flag_clone = abort_flag.clone();
+                        let ctx_clone = repaint_ctx.clone();
 
                         let monitor = std::thread::spawn(move || {
                             let mut last_sent = 0;
@@ -240,10 +770,14 @@ fn spawn_serial_worker(
                                 let current = prog_clone.load(Ordering::SeqCst);
                                 if current != last_sent {
                                     last_sent = current;
-                                    let _ = resp_clone.send(SerialResponse::CutProgress {
-                                        sent: current,
-                                        total: total_bytes,
-                                    });
+                                    send_serial_response(
+                                        &resp_clone,
+                                        &ctx_clone,
+                                        SerialResponse::CutProgress {
+                                            sent: current,
+                                            total: total_bytes,
+                                        },
+                                    );
                                 }
                                 if current >= total_bytes {
                                     break;
@@ -252,32 +786,43 @@ fn spawn_serial_worker(
                             }
                         });
 
-                        let res = dev.send_hpgl_cancellable(
+                        let res = dev.send_hpgl_cancellable_paced(
                             &hpgl,
                             Some(&abort_flag),
                             Some(&progress),
+                            machine_speed_mms,
+                            extra_curve_delay_ms,
                         );
                         let _ = monitor.join();
 
                         match res {
                             Ok(true) => {
-                                let _ = resp_tx.send(SerialResponse::CutProgress {
-                                    sent: total_bytes,
-                                    total: total_bytes,
-                                });
-                                let _ = resp_tx.send(SerialResponse::CutCompleted(true));
+                                send_serial_response(
+                                    &resp_tx,
+                                    &repaint_ctx,
+                                    SerialResponse::CutProgress {
+                                        sent: total_bytes,
+                                        total: total_bytes,
+                                    },
+                                );
+                                send_serial_response(&resp_tx, &repaint_ctx, SerialResponse::CutCompleted(true));
                             }
                             Ok(false) => {
-                                let _ = resp_tx.send(SerialResponse::CutCompleted(false));
+                                send_serial_response(&resp_tx, &repaint_ctx, SerialResponse::CutCompleted(false));
                             }
                             Err(e) => {
                                 active_device = None;
-                                let _ = resp_tx.send(SerialResponse::PortError(format!("Cut error: {}", e)));
-                                let _ = resp_tx.send(SerialResponse::CutCompleted(false));
+                                send_serial_response(&resp_tx, &repaint_ctx, SerialResponse::PortDisconnected);
+                                send_serial_response(
+                                    &resp_tx,
+                                    &repaint_ctx,
+                                    SerialResponse::PortError(format!("Cut error: {}", e)),
+                                );
+                                send_serial_response(&resp_tx, &repaint_ctx, SerialResponse::CutCompleted(false));
                             }
                         }
                     } else {
-                        let _ = resp_tx.send(SerialResponse::CutCompleted(false));
+                        send_serial_response(&resp_tx, &repaint_ctx, SerialResponse::CutCompleted(false));
                     }
                 }
                 SerialCommand::EmergencyHalt => {
@@ -289,37 +834,60 @@ fn spawn_serial_worker(
                     {
                         let _ = dev.emergency_halt();
                     }
-                    let _ = resp_tx.send(SerialResponse::Log("[EMERGENCY STOP] Cutter stopped immediately. Blade lifted.".to_string()));
+                    send_serial_response(
+                        &resp_tx,
+                        &repaint_ctx,
+                        SerialResponse::Log("[EMERGENCY STOP] Cutter stopped immediately. Blade lifted.".to_string()),
+                    );
                 }
             }
         }
     });
 }
 
-fn render_path_item(ui: &mut egui::Ui, path: &mut SvgPathItem, depth: usize, dirty: &mut bool) {
+fn render_path_item(
+    ui: &mut egui::Ui,
+    path: &mut SvgPathItem,
+    depth: usize,
+    dirty: &mut bool,
+    palette: &ThemePalette,
+) {
     ui.horizontal(|ui| {
         ui.add_space((depth as f32) * 14.0);
-        if dot_checkbox(ui, &mut path.selected, "").clicked() {
+        if dot_checkbox(ui, palette, &mut path.selected, "").clicked() {
             *dirty = true;
         }
-        let badge = if path.is_closed { "[Closed]" } else { "[Open]" };
+        let badge = if path.is_closed { "Closed" } else { "Open" };
         let path_label = if !path.name.is_empty() {
-            format!("{} {}", path.name, badge)
+            path.name.clone()
         } else if !path.id.is_empty() {
-            format!("#{} {}", path.id, badge)
+            format!("#{}", path.id)
         } else {
-            format!("Path ({} pts) {}", path.points.len(), badge)
+            format!("Path ({} pts)", path.points.len())
         };
         let text_color = if path.selected {
-            Color32::LIGHT_GRAY
+            palette.text_primary
         } else {
-            Color32::from_rgb(100, 100, 110)
+            palette.text_muted
         };
-        ui.label(egui::RichText::new(path_label).size(11.0).color(text_color));
+        ui.label(egui::RichText::new(path_label).size(11.5).color(text_color));
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            ui.label(
+                egui::RichText::new(badge)
+                    .size(10.0)
+                    .color(if path.selected { palette.text_secondary } else { palette.text_muted }),
+            );
+        });
     });
 }
 
-fn render_group_item(ui: &mut egui::Ui, group: &mut SvgGroupItem, depth: usize, dirty: &mut bool) {
+fn render_group_item(
+    ui: &mut egui::Ui,
+    group: &mut SvgGroupItem,
+    depth: usize,
+    dirty: &mut bool,
+    palette: &ThemePalette,
+) {
     let indent = (depth as f32) * 14.0;
     let total = group.total_paths();
     if total == 0 {
@@ -337,7 +905,7 @@ fn render_group_item(ui: &mut egui::Ui, group: &mut SvgGroupItem, depth: usize, 
         }
 
         let mut checked = is_all;
-        if dot_checkbox(ui, &mut checked, "").clicked() {
+        if dot_checkbox(ui, palette, &mut checked, "").clicked() {
             *dirty = true;
             if is_all {
                 group.set_selected_recursive(false);
@@ -347,9 +915,9 @@ fn render_group_item(ui: &mut egui::Ui, group: &mut SvgGroupItem, depth: usize, 
         }
 
         let tag = if group.is_layer {
-            egui::RichText::new("[Layer]").color(Color32::from_rgb(100, 180, 255)).strong().size(11.0)
+            egui::RichText::new("Layer").color(palette.layer_tag).strong().size(10.5)
         } else {
-            egui::RichText::new("[Group]").color(Color32::from_rgb(255, 180, 100)).size(11.0)
+            egui::RichText::new("Group").color(palette.group_tag).size(10.5)
         };
         ui.label(tag);
 
@@ -362,31 +930,42 @@ fn render_group_item(ui: &mut egui::Ui, group: &mut SvgGroupItem, depth: usize, 
         };
 
         let count_color = if is_all {
-            Color32::from_rgb(0, 210, 255)
+            palette.accent
         } else if is_none {
-            Color32::DARK_GRAY
+            palette.text_muted
         } else {
-            Color32::from_rgb(255, 200, 50)
+            palette.warning
         };
 
         ui.label(
-            egui::RichText::new(format!("{} ({}/{})", display_name, sel_count, total))
+            egui::RichText::new(display_name)
                 .size(11.5)
-                .color(count_color),
+                .color(if is_none { palette.text_muted } else { palette.text_primary }),
         );
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            ui.label(
+                egui::RichText::new(format!("{}/{}", sel_count, total))
+                    .monospace()
+                    .size(10.5)
+                    .color(count_color),
+            );
+        });
     });
 
     if group.expanded {
         for sub_grp in &mut group.groups {
-            render_group_item(ui, sub_grp, depth + 1, dirty);
+            render_group_item(ui, sub_grp, depth + 1, dirty, palette);
         }
         for path in &mut group.paths {
-            render_path_item(ui, path, depth + 1, dirty);
+            render_path_item(ui, path, depth + 1, dirty, palette);
         }
     }
 }
 
 pub struct RedsailGuiApp {
+    #[cfg(feature = "eguidev")]
+    #[allow(dead_code)]
+    devmcp: DevMcp,
     svg_path_input: String,
     loaded_docs: Vec<SvgDocument>,
     file_picker_tx: Sender<Vec<PathBuf>>,
@@ -396,6 +975,8 @@ pub struct RedsailGuiApp {
     force: u32,
     blade_offset: f64,
     flatten_tolerance: f64,
+    machine_speed_mms: u32,
+    curve_delay_ms: u32,
     max_cut_width: f64,
     min_feature: f64,
     scale: f64,
@@ -406,12 +987,12 @@ pub struct RedsailGuiApp {
     lock_aspect_ratio: bool,
     normalize_origin: bool,
 
-    // Canvas (display) axis controls — affects what you see on screen
-    canvas_flip_x: bool,
-    canvas_flip_y: bool,
-    canvas_swap_xy: bool,
+    // Design orientation (WYSIWYG — affects both Canvas preview and Machine cut)
+    design_rotation: DesignRotation,
+    design_mirror_h: bool,
+    design_mirror_v: bool,
 
-    // Machine (cutting) axis controls — affects what the plotter cuts
+    // Hardware plotter axis calibration (matches physical feed/carriage wiring)
     machine_flip_x: bool,
     machine_flip_y: bool,
     machine_swap_xy: bool,
@@ -420,13 +1001,19 @@ pub struct RedsailGuiApp {
     weeding_margin: f64,
     ports: Vec<DetectedPort>,
     selected_port: String,
+    device_connected: bool,
     baud: u32,
     flow_mode: FlowControlMode,
     status_log: Vec<String>,
     cutter_x_steps: i32,
     cutter_y_steps: i32,
+    show_design_panel: bool,
     show_machine_panel: bool,
     show_console_log: bool,
+    show_appearance_popover: bool,
+    show_grid: bool,
+    preview_machine_axes: bool,
+    studio_tab: StudioTab,
     developer_mode: bool,
     jog_step_mm: f64,
     est_pos_x: f64,
@@ -437,8 +1024,10 @@ pub struct RedsailGuiApp {
     cut_total_bytes: usize,
     cmd_tx: Sender<SerialCommand>,
     resp_rx: Receiver<SerialResponse>,
+    repaint_ctx: Arc<OnceLock<egui::Context>>,
     canvas_zoom: f32,
     canvas_pan: Vec2,
+    pending_fit_view: bool,
     pub canvas_origin_corner: CanvasOriginCorner,
     pub show_rulers: bool,
     pub pos_x_mm: f64,
@@ -447,11 +1036,30 @@ pub struct RedsailGuiApp {
     pub target_move_x: f64,
     pub target_move_y: f64,
 
+    // Interface theme — four brightness levels, six accent colors.
+    ui_brightness: Brightness,
+    ui_accent: Accent,
+    applied_theme: Option<(Brightness, Accent)>,
+    fonts_loaded: bool,
+
+    // Screen mode — how much chrome shows around the canvas.
+    screen_mode: ScreenMode,
+
+    // Pending destructive action awaiting user confirmation.
+    confirm_action: Option<ConfirmAction>,
+
     // Transform cache: separate canvas (display) and machine (cutting) caches
     // since they use different axis controls.
     canvas_cache: Option<TransformedOutput>,
     machine_cache: Option<TransformedOutput>,
     transform_dirty: bool,
+}
+
+/// Destructive actions that require explicit user confirmation before executing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ConfirmAction {
+    ClearAllDocuments,
+    EmergencyStop,
 }
 
 fn find_preferred_port(ports: &[DetectedPort]) -> String {
@@ -463,12 +1071,37 @@ fn find_preferred_port(ports: &[DetectedPort]) -> String {
         .unwrap_or_default()
 }
 
-/// Checkbox that paints a filled dot when checked instead of a checkmark.
-fn dot_checkbox(ui: &mut egui::Ui, checked: &mut bool, label: &str) -> egui::Response {
-    let icon_size = ui.spacing().interact_size.y;
+/// Consistent card container for studio & machine panels.
+fn panel_card<R>(
+    ui: &mut egui::Ui,
+    palette: &ThemePalette,
+    add_contents: impl FnOnce(&mut egui::Ui) -> R,
+) -> egui::InnerResponse<R> {
+    egui::Frame::NONE
+        .fill(palette.card_bg)
+        .stroke(Stroke::new(1.0_f32, palette.card_stroke))
+        .corner_radius(egui::CornerRadius::same(8))
+        .inner_margin(egui::Margin::symmetric(10, 9))
+        .show(ui, add_contents)
+}
+
+/// Checkbox that paints a crisp accent-filled indicator when checked.
+fn dot_checkbox(
+    ui: &mut egui::Ui,
+    palette: &ThemePalette,
+    checked: &mut bool,
+    label: &str,
+) -> egui::Response {
+    let icon_size = (ui.spacing().interact_size.y - 2.0).max(16.0);
     let font_id = ui.style().text_styles[&egui::TextStyle::Body].clone();
-    let label_size = font_id.size * label.len() as f32 * 0.6;
-    let total_width = icon_size + ui.spacing().item_spacing.x + label_size;
+    let galley = if label.is_empty() {
+        None
+    } else {
+        Some(ui.fonts(|f| f.layout(label.to_string(), font_id.clone(), palette.text_primary, f32::INFINITY)))
+    };
+    let label_size = galley.as_ref().map(|g| g.size().x).unwrap_or(0.0);
+    let gap = if label.is_empty() { 0.0 } else { ui.spacing().item_spacing.x };
+    let total_width = icon_size + gap + label_size;
 
     let (rect, mut response) = ui.allocate_exact_size(
         egui::vec2(total_width, icon_size),
@@ -481,21 +1114,45 @@ fn dot_checkbox(ui: &mut egui::Ui, checked: &mut bool, label: &str) -> egui::Res
     }
 
     let box_rect = egui::Rect::from_min_size(rect.min, egui::vec2(icon_size, icon_size));
-    let visuals = ui.style().interact_selectable(&response, *checked);
-    let text_color = visuals.fg_stroke.color;
-    ui.painter()
-        .rect_stroke(box_rect, egui::CornerRadius::same(2), visuals.fg_stroke, egui::StrokeKind::Inside);
+    let hovered = response.hovered() || response.has_focus();
 
     if *checked {
-        let center = box_rect.center();
         ui.painter()
-            .circle_filled(center, icon_size * 0.22, text_color);
+            .rect_filled(box_rect, egui::CornerRadius::same(4), palette.accent);
+        if hovered {
+            ui.painter().rect_stroke(
+                box_rect.expand(1.0),
+                egui::CornerRadius::same(5),
+                Stroke::new(1.5_f32, palette.accent),
+                egui::StrokeKind::Outside,
+            );
+        }
+        ui.painter()
+            .circle_filled(box_rect.center(), icon_size * 0.21, palette.on_accent);
+    } else {
+        let stroke_color = if hovered {
+            palette.accent
+        } else {
+            palette.card_stroke
+        };
+        ui.painter()
+            .rect_filled(box_rect, egui::CornerRadius::same(4), palette.sub_surface_bg);
+        ui.painter().rect_stroke(
+            box_rect,
+            egui::CornerRadius::same(4),
+            Stroke::new(1.2_f32, stroke_color),
+            egui::StrokeKind::Inside,
+        );
     }
 
-    if !label.is_empty() {
-        let galley = ui.fonts(|f| f.layout(label.to_string(), font_id, text_color, f32::INFINITY));
+    if let Some(galley) = galley {
+        let text_color = if hovered {
+            palette.text_primary
+        } else {
+            palette.text_secondary
+        };
         let text_pos = egui::pos2(
-            box_rect.right() + ui.spacing().item_spacing.x,
+            box_rect.right() + gap,
             rect.center().y - galley.size().y / 2.0,
         );
         ui.painter().galley(text_pos, galley, text_color);
@@ -516,6 +1173,7 @@ impl Default for RedsailGuiApp {
         let (cmd_tx, cmd_rx) = channel::<SerialCommand>();
         let (resp_tx, resp_rx) = channel::<SerialResponse>();
         let (file_picker_tx, file_picker_rx) = channel::<Vec<PathBuf>>();
+        let repaint_ctx = Arc::new(OnceLock::new());
 
         spawn_serial_worker(
             selected_port.clone(),
@@ -524,9 +1182,12 @@ impl Default for RedsailGuiApp {
             cmd_rx,
             resp_tx,
             abort_flag.clone(),
+            repaint_ctx.clone(),
         );
 
         let mut app = Self {
+            #[cfg(feature = "eguidev")]
+            devmcp: DevMcp::new(),
             svg_path_input: String::new(),
             loaded_docs: Vec::new(),
             file_picker_tx,
@@ -535,7 +1196,9 @@ impl Default for RedsailGuiApp {
             speed: 20,
             force: 40,
             blade_offset: 0.0,
-            flatten_tolerance: 0.1,
+            flatten_tolerance: 0.015,
+            machine_speed_mms: 25,
+            curve_delay_ms: 0,
             max_cut_width: 600.0,
             min_feature: 0.5,
             scale: 1.0,
@@ -546,13 +1209,15 @@ impl Default for RedsailGuiApp {
             lock_aspect_ratio: true,
             normalize_origin: true,
 
-            // Canvas defaults: match SVG as-is
-            canvas_flip_x: false,
-            canvas_flip_y: false,
-            canvas_swap_xy: false,
+            // Design orientation defaults: 0°, no mirror (WYSIWYG)
+            design_rotation: DesignRotation::Deg0,
+            design_mirror_h: false,
+            design_mirror_v: false,
 
-            // Machine defaults: plotter X/Y swapped (feed=X, carriage=Y), flip Y for standard Redsail
-            machine_flip_x: false,
+            // Machine defaults calibrated to Precision Jog:
+            //   Plotter X = Feed (+Up), Plotter Y = Carriage (+Left), Origin = Bottom-Right
+            //   Swap X/Y + Flip X + Flip Y maps SVG (X=Right, Y=Down) cleanly onto Precision Jog axes.
+            machine_flip_x: true,
             machine_flip_y: true,
             machine_swap_xy: true,
 
@@ -560,13 +1225,19 @@ impl Default for RedsailGuiApp {
             weeding_margin: 5.0,
             ports,
             selected_port,
+            device_connected: false,
             baud,
             flow_mode,
             status_log: vec!["Plotter GUI initialized.".to_string()],
             cutter_x_steps: 0,
             cutter_y_steps: 0,
+            show_design_panel: true,
             show_machine_panel: true,
             show_console_log: false,
+            show_appearance_popover: false,
+            show_grid: true,
+            preview_machine_axes: false,
+            studio_tab: StudioTab::default(),
             developer_mode: false,
             jog_step_mm: 10.0,
             est_pos_x: 0.0,
@@ -577,8 +1248,10 @@ impl Default for RedsailGuiApp {
             cut_total_bytes: 0,
             cmd_tx,
             resp_rx,
+            repaint_ctx,
             canvas_zoom: 1.0,
             canvas_pan: Vec2::ZERO,
+            pending_fit_view: false,
             canvas_origin_corner: CanvasOriginCorner::BottomRight,
             show_rulers: true,
             pos_x_mm: 0.0,
@@ -586,11 +1259,27 @@ impl Default for RedsailGuiApp {
             pos_active_only: true,
             target_move_x: 0.0,
             target_move_y: 0.0,
+            ui_brightness: Brightness::default(),
+            ui_accent: Accent::default(),
+            applied_theme: None,
+            fonts_loaded: false,
+            screen_mode: ScreenMode::default(),
+            confirm_action: None,
             canvas_cache: None,
             machine_cache: None,
             transform_dirty: true,
         };
 
+        app.load_svg();
+        app
+    }
+}
+
+#[cfg(feature = "eguidev")]
+impl RedsailGuiApp {
+    /// Create a new app with a pre-attached eguidev DevMcp handle.
+    fn new(devmcp: DevMcp) -> Self {
+        let mut app = Self { devmcp, ..Self::default() };
         app.load_svg();
         app
     }
@@ -631,8 +1320,6 @@ impl RedsailGuiApp {
         // ---- Phase 1: raw document bounds ----
         let mut doc_min_x = f64::MAX;
         let mut doc_min_y = f64::MAX;
-        let mut doc_max_x = f64::MIN;
-        let mut doc_max_y = f64::MIN;
 
         let mut act_raw_min_x = f64::MAX;
         let mut act_raw_min_y = f64::MAX;
@@ -641,9 +1328,7 @@ impl RedsailGuiApp {
         for (path, is_active) in &all_paths {
             for pt in path {
                 if pt.x < doc_min_x { doc_min_x = pt.x; }
-                if pt.x > doc_max_x { doc_max_x = pt.x; }
                 if pt.y < doc_min_y { doc_min_y = pt.y; }
-                if pt.y > doc_max_y { doc_max_y = pt.y; }
 
                 if *is_active {
                     has_active = true;
@@ -651,11 +1336,6 @@ impl RedsailGuiApp {
                     if pt.y < act_raw_min_y { act_raw_min_y = pt.y; }
                 }
             }
-        }
-
-        if doc_min_x > doc_max_x || doc_min_y > doc_max_y {
-            doc_min_x = 0.0; doc_max_x = 0.0;
-            doc_min_y = 0.0; doc_max_y = 0.0;
         }
         if !has_active {
             act_raw_min_x = 0.0;
@@ -747,12 +1427,59 @@ impl RedsailGuiApp {
             }
         }
 
-        // ---- Phase 3: apply flip/swap to get final points ----
-        let apply_axis = |pt: &kurbo::Point, max_x: f64, max_y: f64| -> kurbo::Point {
+        // ---- Phase 2b: apply WYSIWYG design orientation (mirror + rotate) ----
+        let design_w = (base_act_max_x - base_act_min_x).max(0.0);
+        let design_h = (base_act_max_y - base_act_min_y).max(0.0);
+        let orient_pt = |pt: &kurbo::Point| -> kurbo::Point {
+            if self.design_rotation == DesignRotation::Deg0 && !self.design_mirror_h && !self.design_mirror_v {
+                return *pt;
+            }
+            let mut u = pt.x - base_act_min_x;
+            let mut v = pt.y - base_act_min_y;
+            if self.design_mirror_h {
+                u = design_w - u;
+            }
+            if self.design_mirror_v {
+                v = design_h - v;
+            }
+            let (ru, rv) = match self.design_rotation {
+                DesignRotation::Deg0 => (u, v),
+                DesignRotation::Deg90 => (design_h - v, u),
+                DesignRotation::Deg180 => (design_w - u, design_h - v),
+                DesignRotation::Deg270 => (v, design_w - u),
+            };
+            kurbo::Point::new(base_act_min_x + ru, base_act_min_y + rv)
+        };
+
+        let mut oriented_active_paths: Vec<Vec<kurbo::Point>> = Vec::with_capacity(base_active_paths.len());
+        let mut oriented_inactive_paths: Vec<Vec<kurbo::Point>> = Vec::with_capacity(base_inactive_paths.len());
+        let mut rot_min_x = f64::MAX;
+        let mut rot_min_y = f64::MAX;
+        let mut rot_max_x = f64::MIN;
+        let mut rot_max_y = f64::MIN;
+
+        for path in &base_active_paths {
+            let pts: Vec<kurbo::Point> = path.iter().map(&orient_pt).collect();
+            for pt in &pts {
+                if pt.x < rot_min_x { rot_min_x = pt.x; }
+                if pt.x > rot_max_x { rot_max_x = pt.x; }
+                if pt.y < rot_min_y { rot_min_y = pt.y; }
+                if pt.y > rot_max_y { rot_max_y = pt.y; }
+            }
+            oriented_active_paths.push(pts);
+        }
+        for path in &base_inactive_paths {
+            oriented_inactive_paths.push(path.iter().map(&orient_pt).collect());
+        }
+
+        // ---- Phase 3: apply hardware calibration flip/swap to get final points ----
+        // Flip mirrors within the active bounding box: min + max - val.
+        // This preserves min so the flipped origin stays anchored (not wiped to 0).
+        let apply_axis = |pt: &kurbo::Point, min_x: f64, min_y: f64, max_x: f64, max_y: f64| -> kurbo::Point {
             let mut x = pt.x;
             let mut y = pt.y;
-            if flip_x { x = max_x - x; }
-            if flip_y { y = max_y - y; }
+            if flip_x { x = min_x + max_x - x; }
+            if flip_y { y = min_y + max_y - y; }
             if swap_xy { std::mem::swap(&mut x, &mut y); }
             kurbo::Point::new(x, y)
         };
@@ -765,8 +1492,10 @@ impl RedsailGuiApp {
         let mut act_max_x = f64::MIN;
         let mut act_max_y = f64::MIN;
 
-        for path in &base_active_paths {
-            let pts: Vec<kurbo::Point> = path.iter().map(|pt| apply_axis(pt, base_act_max_x, base_act_max_y)).collect();
+        for path in &oriented_active_paths {
+            let pts: Vec<kurbo::Point> = path.iter()
+                .map(|pt| apply_axis(pt, rot_min_x, rot_min_y, rot_max_x, rot_max_y))
+                .collect();
             for pt in &pts {
                 if pt.x < act_min_x { act_min_x = pt.x; }
                 if pt.x > act_max_x { act_max_x = pt.x; }
@@ -776,8 +1505,12 @@ impl RedsailGuiApp {
             active_paths.push(pts);
         }
 
-        for path in &base_inactive_paths {
-            let pts: Vec<kurbo::Point> = path.iter().map(|pt| apply_axis(pt, doc_max_x, doc_max_y)).collect();
+        for path in &oriented_inactive_paths {
+            // Inactive paths use the same active bounds for flip consistency
+            // (they were already scaled+offset in Phase 2, so raw doc bounds are wrong).
+            let pts: Vec<kurbo::Point> = path.iter()
+                .map(|pt| apply_axis(pt, rot_min_x, rot_min_y, rot_max_x, rot_max_y))
+                .collect();
             inactive_paths.push(pts);
         }
 
@@ -808,19 +1541,14 @@ impl RedsailGuiApp {
             active_paths,
             inactive_paths,
             weeding_box,
-            bounds: (doc_min_x, doc_min_y, doc_max_x, doc_max_y),
             active_bounds,
         }
     }
 
-    /// Compute both canvas and machine transforms if dirty and store them in the cache.
+    /// Compute both canvas (WYSIWYG) and machine (hardware-calibrated) transforms if dirty.
     fn ensure_transform_computed(&mut self) {
         if self.transform_dirty {
-            let canvas = self.compute_transform(
-                self.canvas_flip_x,
-                self.canvas_flip_y,
-                self.canvas_swap_xy,
-            );
+            let canvas = self.compute_transform(false, false, false);
             let machine = self.compute_transform(
                 self.machine_flip_x,
                 self.machine_flip_y,
@@ -856,8 +1584,20 @@ impl RedsailGuiApp {
         self.log(format!("Refreshed ports: found {} device(s).", self.ports.len()));
     }
 
+    /// Force-reconnect to the currently selected serial port.
+    fn reconnect_device(&mut self) {
+        if self.selected_port.is_empty() {
+            self.log("[Error] No serial port selected to reconnect to.".to_string());
+            return;
+        }
+        self.device_connected = false;
+        let _ = self.cmd_tx.send(SerialCommand::Reconnect);
+        self.log(format!("Reconnecting to {}...", self.selected_port));
+    }
+
     fn open_multi_file_dialog(&self) {
         let tx = self.file_picker_tx.clone();
+        let repaint_ctx = self.repaint_ctx.clone();
         std::thread::spawn(move || {
             let output = std::process::Command::new("zenity")
                 .env("GDK_BACKEND", "x11") // Bypass Wayland portal parent window association deadlock on Hyprland
@@ -877,6 +1617,9 @@ impl RedsailGuiApp {
                     .collect();
                 if !paths.is_empty() {
                     let _ = tx.send(paths);
+                    if let Some(ctx) = repaint_ctx.get() {
+                        ctx.request_repaint();
+                    }
                 }
             }
         });
@@ -950,11 +1693,11 @@ impl RedsailGuiApp {
 
     fn add_svg_from_path(&mut self, path: &Path) {
         // Reject directories — read_to_string on a directory errors, but check up front for a clearer message
-        if let Ok(metadata) = fs::metadata(path) {
-            if metadata.is_dir() {
-                self.log(format!("Failed to read file '{}': path is a directory, not a file", path.display()));
-                return;
-            }
+        if let Ok(metadata) = fs::metadata(path)
+            && metadata.is_dir()
+        {
+            self.log(format!("Failed to read file '{}': path is a directory, not a file", path.display()));
+            return;
         }
 
         // Sanity-check file size to avoid OOM on accidentally-opened huge files
@@ -1029,11 +1772,11 @@ impl RedsailGuiApp {
         let path = PathBuf::from(input);
 
         // Reject directories up front
-        if let Ok(metadata) = fs::metadata(&path) {
-            if metadata.is_dir() {
-                self.log(format!("File does not exist: '{}' is a directory", input));
-                return;
-            }
+        if let Ok(metadata) = fs::metadata(&path)
+            && metadata.is_dir()
+        {
+            self.log(format!("File does not exist: '{}' is a directory", input));
+            return;
         }
 
         if path.exists() {
@@ -1059,24 +1802,15 @@ impl RedsailGuiApp {
         let limits = cut_validation::CutLimits {
             max_cut_width_mm: Some(self.max_cut_width),
             max_cut_length_mm: None, // feed length unlimited
-            min_feature_mm: self.min_feature,
         };
-        if let Err(e) = cut_validation::validate_cut_limits(
+        cut_validation::validate_cut_limits(
             &output.active_paths,
             output.weeding_box.as_ref(),
             &limits,
-        ) {
-            return Err(e);
-        }
-
-        let settings = CutterSettings {
-            speed: self.speed,
-            force: self.force,
-            blade_offset_mm: self.blade_offset,
-        };
+        )?;
 
         let compensator = BladeCompensator::new(self.blade_offset);
-        let mut builder = HpglBuilder::new(&settings);
+        let mut builder = HpglBuilder::new();
         let mut total_points = 0;
 
         // 1. Cut all active/selected design paths first
@@ -1093,11 +1827,12 @@ impl RedsailGuiApp {
 
             total_points += compensated.len();
             let start = compensated[0];
-            builder.pen_up(mm_to_plotter(start.y), mm_to_plotter(start.x));
+            // Machine axis controls (flip/swap) already applied in compute_transform.
+            // Points are in plotter orientation: emit (x, y) directly, no second swap.
+            builder.pen_up(mm_to_plotter(start.x), mm_to_plotter(start.y));
             for pt in &compensated[1..] {
-                builder.pen_down(mm_to_plotter(pt.y), mm_to_plotter(pt.x));
+                builder.pen_down(mm_to_plotter(pt.x), mm_to_plotter(pt.y));
             }
-            builder.pen_up_in_place();
         }
 
         // 2. Cut outer weeding border last
@@ -1106,11 +1841,10 @@ impl RedsailGuiApp {
             if !compensated_box.is_empty() {
                 total_points += compensated_box.len();
                 let start = compensated_box[0];
-                builder.pen_up(mm_to_plotter(start.y), mm_to_plotter(start.x));
+                builder.pen_up(mm_to_plotter(start.x), mm_to_plotter(start.y));
                 for pt in &compensated_box[1..] {
-                    builder.pen_down(mm_to_plotter(pt.y), mm_to_plotter(pt.x));
+                    builder.pen_down(mm_to_plotter(pt.x), mm_to_plotter(pt.y));
                 }
-                builder.pen_up_in_place();
             }
         }
 
@@ -1123,44 +1857,19 @@ impl RedsailGuiApp {
             return;
         }
 
+        let doc_count_before = self.loaded_docs.len();
         self.add_svg_content(EMBEDDED_TEST_CUT_SVG, "test_cut.svg", None);
         self.log("Cutting Test Pattern (with blade compensation & safe background streaming)...".to_string());
         self.execute_cut(false);
+        // Remove the test pattern from the project after cutting so it doesn't pollute the user's artwork
+        if self.loaded_docs.len() == doc_count_before + 1 {
+            self.loaded_docs.truncate(doc_count_before);
+            self.transform_dirty = true;
+            self.log("Test pattern removed from project.".to_string());
+        }
     }
 
-    fn execute_test_box(&mut self) {
-        if self.is_cutting {
-            self.log("[Warning] A cut job or test is already in progress.".to_string());
-            return;
-        }
-
-        if self.selected_port.is_empty() {
-            self.log("[Error] No serial port selected!".to_string());
-            return;
-        }
-
-        self.ensure_transform_computed();
-        let output = self.machine_cache.as_ref().unwrap().clone();
-        if output.active_paths.is_empty() {
-            self.log("[Warning] No active vector paths to trace. Please check at least one layer in Artwork & Layers.".to_string());
-            return;
-        }
-
-        // Impossible-cut prevention: validate plotter max width and min feature size.
-        let limits = cut_validation::CutLimits {
-            max_cut_width_mm: Some(self.max_cut_width),
-            max_cut_length_mm: None, // feed length unlimited
-            min_feature_mm: self.min_feature,
-        };
-        if let Err(e) = cut_validation::validate_cut_limits(
-            &output.active_paths,
-            output.weeding_box.as_ref(),
-            &limits,
-        ) {
-            self.log(format!("[Error] {}", e));
-            return;
-        }
-
+    fn build_test_box_hpgl(output: &TransformedOutput, _speed: u32, _force: u32) -> Result<TestBoxPlan, String> {
         // Determine outer bounding rectangle in cut coordinates
         let (min_x, min_y, max_x, max_y) = if let Some(wbox) = &output.weeding_box {
             let mut bx0 = f64::MAX;
@@ -1191,28 +1900,17 @@ impl RedsailGuiApp {
         };
 
         if min_x > max_x || min_y > max_y {
-            self.log("[Warning] Invalid geometry bounds for Test Box.".to_string());
-            return;
+            return Err("Invalid geometry bounds for Test Box.".to_string());
         }
 
         let width_mm = max_x - min_x;
         let height_mm = max_y - min_y;
 
-        self.log(format!(
-            "Tracing Test Box ({:.1} mm x {:.1} mm) from ({:.1}, {:.1}) to ({:.1}, {:.1}) with blade lifted (PU)...",
-            width_mm, height_mm, min_x, min_y, max_x, max_y
-        ));
-
-        let settings = CutterSettings {
-            speed: self.speed,
-            force: self.force,
-            blade_offset_mm: 0.0,
-        };
-
-        let mut builder = HpglBuilder::new(&settings);
+        let mut builder = HpglBuilder::new();
         builder.pen_up_in_place();
 
-        // Trace the four corners with Pen Up (PU)
+        // `output` comes from `machine_cache`, which already applied `machine_swap_xy`.
+        // Emit (x, y) directly without swapping a second time.
         let p0_x = mm_to_plotter(min_x);
         let p0_y = mm_to_plotter(min_y);
         let p1_x = mm_to_plotter(max_x);
@@ -1222,21 +1920,74 @@ impl RedsailGuiApp {
         let p3_x = mm_to_plotter(min_x);
         let p3_y = mm_to_plotter(max_y);
 
-        builder.pen_up(p0_y, p0_x);
-        builder.pen_up(p1_y, p1_x);
-        builder.pen_up(p2_y, p2_x);
-        builder.pen_up(p3_y, p3_x);
-        builder.pen_up(p0_y, p0_x);
+        builder.pen_up(p0_x, p0_y);
+        builder.pen_up(p1_x, p1_y);
+        builder.pen_up(p2_x, p2_y);
+        builder.pen_up(p3_x, p3_y);
+        builder.pen_up(p0_x, p0_y);
 
-        let hpgl = builder.finish();
+        Ok(TestBoxPlan {
+            hpgl: builder.finish(),
+            width_mm,
+            height_mm,
+            bounds: (min_x, min_y, max_x, max_y),
+        })
+    }
+
+    fn execute_test_box(&mut self) {
+        if self.is_cutting {
+            self.log("[Warning] A cut job or test is already in progress.".to_string());
+            return;
+        }
+
+        if self.selected_port.is_empty() {
+            self.log("[Error] No serial port selected!".to_string());
+            return;
+        }
+
+        self.ensure_transform_computed();
+        let output = self.machine_cache.as_ref().unwrap().clone();
+        if output.active_paths.is_empty() {
+            self.log("[Warning] No active vector paths to trace. Please check at least one layer in Artwork & Layers.".to_string());
+            return;
+        }
+
+        // Impossible-cut prevention: validate plotter max width and min feature size.
+        let limits = cut_validation::CutLimits {
+            max_cut_width_mm: Some(self.max_cut_width),
+            max_cut_length_mm: None, // feed length unlimited
+        };
+        if let Err(e) = cut_validation::validate_cut_limits(
+            &output.active_paths,
+            output.weeding_box.as_ref(),
+            &limits,
+        ) {
+            self.log(format!("[Error] {}", e));
+            return;
+        }
+
+        let plan = match Self::build_test_box_hpgl(&output, self.speed, self.force) {
+            Ok(res) => res,
+            Err(msg) => {
+                self.log(format!("[Warning] {}", msg));
+                return;
+            }
+        };
+
+        let (min_x, min_y, max_x, max_y) = plan.bounds;
+        self.log(format!(
+            "Tracing Test Box ({:.1} mm x {:.1} mm) from ({:.1}, {:.1}) to ({:.1}, {:.1}) with blade lifted (PU)...",
+            plan.width_mm, plan.height_mm, min_x, min_y, max_x, max_y
+        ));
 
         self.cut_progress_bytes = 0;
-        self.cut_total_bytes = hpgl.len();
+        self.cut_total_bytes = plan.hpgl.len();
         self.is_cutting = true;
 
         let _ = self.cmd_tx.send(SerialCommand::ExecuteHpgl {
-            hpgl,
-            total_pts: 5,
+            hpgl: plan.hpgl,
+            machine_speed_mms: self.machine_speed_mms as f64,
+            extra_curve_delay_ms: self.curve_delay_ms as u64,
         });
     }
 
@@ -1246,9 +1997,16 @@ impl RedsailGuiApp {
             return;
         }
 
+        let doc_count_before = self.loaded_docs.len();
         self.add_svg_content(EMBEDDED_AXIS_TEST_SVG, "axis_test.svg", None);
         self.log("Cutting Axis Test Pattern (aligned with visual canvas preview)...".to_string());
         self.execute_cut(false);
+        // Remove the test pattern from the project after cutting so it doesn't pollute the user's artwork
+        if self.loaded_docs.len() == doc_count_before + 1 {
+            self.loaded_docs.truncate(doc_count_before);
+            self.transform_dirty = true;
+            self.log("Test pattern removed from project.".to_string());
+        }
     }
 
     fn cancel_cut(&mut self) {
@@ -1291,7 +2049,8 @@ impl RedsailGuiApp {
 
                 let _ = self.cmd_tx.send(SerialCommand::ExecuteHpgl {
                     hpgl,
-                    total_pts: pts,
+                    machine_speed_mms: self.machine_speed_mms as f64,
+                    extra_curve_delay_ms: self.curve_delay_ms as u64,
                 });
             }
             Err(e) => self.log(format!("[Error] {}", e)),
@@ -1342,6 +2101,10 @@ impl RedsailGuiApp {
     }
 
     fn go_home(&mut self) {
+        if self.is_cutting {
+            self.log("[Blocked] Cannot go home while a cut job is in progress.".to_string());
+            return;
+        }
         self.cutter_x_steps = 0;
         self.cutter_y_steps = 0;
         self.est_pos_x = 0.0;
@@ -1355,28 +2118,47 @@ impl RedsailGuiApp {
             return;
         }
 
-        // On this swapped-axis Redsail plotter:
-        //   X axis = vinyl feed, Y axis = carriage
-        //   HP-GL PU{x},{y}: first coord = feed(X), second coord = carriage(Y)
-        let target_x_steps = (y_mm * 40.0).round() as i32; // feed position -> first coord
-        let target_y_steps = (x_mm * 40.0).round() as i32; // carriage position -> second coord
+        // On this Redsail plotter:
+        //   X axis = vinyl feed -> first HP-GL coordinate -> cutter_x_steps
+        //   Y axis = carriage   -> second HP-GL coordinate -> cutter_y_steps
+        let target_x_steps = (x_mm * 40.0).round() as i32;
+        let target_y_steps = (y_mm * 40.0).round() as i32;
         self.cutter_x_steps = target_x_steps;
         self.cutter_y_steps = target_y_steps;
         let cmd = format!("PA;PU{},{};", self.cutter_x_steps, self.cutter_y_steps);
-        let desc = format!("Rapid move to Feed(X)={:.1} mm, Carriage(Y)={:.1} mm", y_mm, x_mm);
+        let desc = format!("Rapid move to Feed(X)={:.1} mm, Carriage(Y)={:.1} mm", x_mm, y_mm);
         self.send_raw_command(&cmd, &desc);
-        self.est_pos_x = (y_mm * 10.0).round() / 10.0;
-        self.est_pos_y = (x_mm * 10.0).round() / 10.0;
+        self.est_pos_x = (x_mm * 10.0).round() / 10.0;
+        self.est_pos_y = (y_mm * 10.0).round() / 10.0;
     }
 
     fn set_origin_here(&mut self) {
+        if self.is_cutting {
+            self.log("[Blocked] Cannot set origin while a cut job is in progress.".to_string());
+            return;
+        }
         self.cutter_x_steps = 0;
         self.cutter_y_steps = 0;
         self.est_pos_x = 0.0;
         self.est_pos_y = 0.0;
-        // Reinitialize HP-GL frame at the current physical position without commanding any motor movement
-        let cmd = format!("IN;SP1;PA;VS{};FS{};", self.speed, self.force);
-        self.send_raw_command(&cmd, "Origin set at current tool position (0.0, 0.0)");
+        // Redsail Easy Cut Studio 6 init (`IN;PA;PU;`) at the current physical position
+        self.send_raw_command("IN;PA;PU;", "Origin set at current tool position (0.0, 0.0)");
+    }
+
+    fn test_connection(&mut self) {
+        if self.is_cutting {
+            self.log("[Blocked] Cannot test connection while a cut job is in progress.".to_string());
+            return;
+        }
+        self.cutter_x_steps = 0;
+        self.cutter_y_steps = 0;
+        self.est_pos_x = 0.0;
+        self.est_pos_y = 0.0;
+        // SKILL.md Test Connection (`slot 53`): IN;PA;PU; -> PU0,500; -> PU0,0; -> PG;
+        self.send_raw_command(
+            "IN;PA;PU;PU0,500;PU0,0;PG;",
+            "Test Connection (init -> 12.5mm nudge -> origin -> PG)",
+        );
     }
 
     fn feed_out(&mut self, dist_mm: f64) {
@@ -1384,31 +2166,1773 @@ impl RedsailGuiApp {
     }
 
     fn pen_drop(&mut self) {
+        if self.is_cutting {
+            self.log("[Blocked] Cannot drop pen while a cut job is in progress.".to_string());
+            return;
+        }
         self.send_raw_command("PD;", "Pen/Blade Down");
     }
 
     fn pen_lift(&mut self) {
+        if self.is_cutting {
+            self.log("[Blocked] Cannot lift pen while a cut job is in progress.".to_string());
+            return;
+        }
         self.send_raw_command("PU;", "Pen/Blade Up");
     }
 
     fn pen_tap(&mut self) {
+        if self.is_cutting {
+            self.log("[Blocked] Cannot tap pen while a cut job is in progress.".to_string());
+            return;
+        }
         self.send_raw_command("PD;PU;", "Pen/Blade Tap Test");
     }
 
     fn machine_reset(&mut self) {
+        if self.is_cutting {
+            self.log("[Blocked] Cannot reset machine while a cut job is in progress.".to_string());
+            return;
+        }
         self.cutter_x_steps = 0;
         self.cutter_y_steps = 0;
         self.est_pos_x = 0.0;
         self.est_pos_y = 0.0;
-        let cmd = format!("IN;SP1;PA;VS{};FS{};PU0,0;", self.speed, self.force);
-        self.send_raw_command(&cmd, "Machine Reset / Reinitialize");
+        self.send_raw_command("IN;PA;PU;PU0,0;PG;", "Machine Reset / Reinitialize (IN;PA;PU;)");
+    }
+}
+
+impl RedsailGuiApp {
+    fn connection_state(&self, palette: &ThemePalette) -> (Color32, Color32, &'static str) {
+        let has_cutter = self.device_connected
+            && self.ports.iter().any(|p| p.name == self.selected_port && p.is_likely_cutter);
+        let has_port = self.device_connected && !self.selected_port.is_empty();
+
+        if has_cutter {
+            (palette.success_bg, palette.success, "Cutter Ready")
+        } else if has_port {
+            (palette.warning_bg, palette.warning, "Connected")
+        } else if !self.selected_port.is_empty() {
+            (palette.danger_bg, palette.danger, "Port Offline")
+        } else {
+            (palette.card_bg, palette.text_muted, "No Device")
+        }
+    }
+
+    fn active_canvas_dimensions(&self) -> (f64, f64) {
+        let cache = if self.preview_machine_axes {
+            self.machine_cache.as_ref()
+        } else {
+            self.canvas_cache.as_ref()
+        };
+        if let Some(out) = cache {
+            let mut min_x = f64::MAX;
+            let mut min_y = f64::MAX;
+            let mut max_x = f64::MIN;
+            let mut max_y = f64::MIN;
+            for path in &out.active_paths {
+                for pt in path {
+                    if pt.x < min_x { min_x = pt.x; }
+                    if pt.x > max_x { max_x = pt.x; }
+                    if pt.y < min_y { min_y = pt.y; }
+                    if pt.y > max_y { max_y = pt.y; }
+                }
+            }
+            if min_x <= max_x && min_y <= max_y {
+                return ((max_x - min_x).max(0.0), (max_y - min_y).max(0.0));
+            }
+        }
+        (self.custom_width_mm, self.custom_height_mm)
+    }
+
+    fn handle_shortcuts(&mut self, ctx: &egui::Context) {
+        let wants_kb = ctx.wants_keyboard_input();
+        let input = ctx.input(|i| i.clone());
+
+        if input.modifiers.ctrl && input.key_pressed(egui::Key::O) {
+            self.open_multi_file_dialog();
+        }
+        if !wants_kb && input.modifiers.ctrl && input.modifiers.shift && input.key_pressed(egui::Key::A) {
+            self.select_all(false);
+        } else if !wants_kb && input.modifiers.ctrl && input.key_pressed(egui::Key::A) {
+            self.select_all(true);
+        }
+        if input.key_pressed(egui::Key::F11) {
+            self.screen_mode = if self.screen_mode == ScreenMode::Normal {
+                ScreenMode::FullScreen
+            } else {
+                ScreenMode::Normal
+            };
+        }
+        if input.key_pressed(egui::Key::Escape) {
+            if self.confirm_action.is_some() {
+                self.confirm_action = None;
+            } else if self.show_appearance_popover {
+                self.show_appearance_popover = false;
+            } else if self.screen_mode != ScreenMode::Normal {
+                self.screen_mode = ScreenMode::Normal;
+            } else if !wants_kb && self.selected_paths_count() > 0 {
+                self.select_all(false);
+            }
+        }
+        if !wants_kb && input.key_pressed(egui::Key::F) {
+            self.pending_fit_view = true;
+        }
+        if !wants_kb && input.key_pressed(egui::Key::Space) && self.is_cutting {
+            self.confirm_action = Some(ConfirmAction::EmergencyStop);
+        }
+    }
+
+    fn render_confirm_modal(&mut self, ctx: &egui::Context, palette: &ThemePalette) {
+        let Some(action) = self.confirm_action else {
+            return;
+        };
+
+        // Dimmed backdrop scrim that blocks background pointer interaction.
+        let screen_rect = ctx.screen_rect();
+        egui::Area::new(egui::Id::new("confirm_modal_scrim"))
+            .fixed_pos(screen_rect.min)
+            .order(egui::Order::Middle)
+            .interactable(true)
+            .show(ctx, |ui| {
+                let (rect, _) = ui.allocate_exact_size(screen_rect.size(), egui::Sense::click());
+                ui.painter().rect_filled(rect, 0.0, palette.scrim);
+            });
+
+        egui::Window::new("Confirm Action")
+            .collapsible(false)
+            .resizable(false)
+            .title_bar(false)
+            .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+            .fixed_size([360.0, 172.0])
+            .frame(
+                egui::Frame::NONE
+                    .fill(palette.window_bg)
+                    .stroke(Stroke::new(1.2_f32, palette.danger))
+                    .corner_radius(egui::CornerRadius::same(10))
+                    .inner_margin(egui::Margin::same(18)),
+            )
+            .show(ctx, |ui| {
+                let (title, body, ok_label) = match action {
+                    ConfirmAction::ClearAllDocuments => (
+                        "Clear All Designs?",
+                        "This removes every loaded SVG file from the current workspace. This cannot be undone.",
+                        "Clear All",
+                    ),
+                    ConfirmAction::EmergencyStop => (
+                        "EMERGENCY STOP",
+                        "Immediately halt the plotter carriage and lift the blade. The active cut job will be aborted.",
+                        "STOP NOW",
+                    ),
+                };
+
+                ui.horizontal(|ui| {
+                    ui.colored_label(palette.danger, egui::RichText::new(icons::WARNING).size(18.0));
+                    ui.label(egui::RichText::new(title).strong().size(15.5).color(palette.danger));
+                });
+                ui.add_space(6.0);
+                ui.label(egui::RichText::new(body).size(12.0).color(palette.text_secondary));
+                ui.add_space(16.0);
+
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let ok_btn = egui::Button::new(
+                        egui::RichText::new(ok_label).strong().color(Color32::WHITE),
+                    )
+                    .fill(palette.danger);
+                    if ui.add_sized([110.0, 30.0], ok_btn).clicked() {
+                        match action {
+                            ConfirmAction::ClearAllDocuments => self.clear_all_documents(),
+                            ConfirmAction::EmergencyStop => self.cancel_cut(),
+                        }
+                        self.confirm_action = None;
+                    }
+                    ui.add_space(6.0);
+                    if ui.add_sized([90.0, 30.0], egui::Button::new("Cancel")).clicked() {
+                        self.confirm_action = None;
+                    }
+                });
+            });
+    }
+
+    fn render_appearance_popover(&mut self, ctx: &egui::Context, palette: &ThemePalette) {
+        if !self.show_appearance_popover {
+            return;
+        }
+        egui::Window::new("View & Appearance")
+            .collapsible(false)
+            .resizable(false)
+            .title_bar(false)
+            .anchor(egui::Align2::RIGHT_TOP, Vec2::new(-14.0, 48.0))
+            .fixed_size([292.0, 230.0])
+            .frame(
+                egui::Frame::NONE
+                    .fill(palette.window_bg)
+                    .stroke(Stroke::new(1.0_f32, palette.card_stroke))
+                    .corner_radius(egui::CornerRadius::same(10))
+                    .inner_margin(egui::Margin::same(14)),
+            )
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    let theme_icon = if palette.dark { icons::MOON } else { icons::SUN };
+                    ui.label(
+                        egui::RichText::new(format!("{} View & Appearance", theme_icon))
+                            .strong()
+                            .size(13.0)
+                            .color(palette.text_primary),
+                    );
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui.small_button(icons::X).on_hover_text("Close (Esc)").clicked() {
+                            self.show_appearance_popover = false;
+                        }
+                    });
+                });
+                ui.add_space(6.0);
+                ui.separator();
+                ui.add_space(4.0);
+
+                ui.label(egui::RichText::new("BRIGHTNESS").size(10.0).strong().color(palette.text_muted));
+                ui.add_space(3.0);
+                ui.horizontal(|ui| {
+                    let btn_w = ((ui.available_width() - 18.0) / 4.0).max(52.0);
+                    for b in Brightness::ALL {
+                        let active = self.ui_brightness == b;
+                        let btn = egui::Button::new(
+                            egui::RichText::new(b.short_label())
+                                .size(11.0)
+                                .color(if active { palette.on_accent } else { palette.text_primary }),
+                        )
+                        .fill(if active { palette.accent } else { palette.card_bg });
+                        if ui
+                            .add_sized([btn_w, 26.0], btn)
+                            .on_hover_text(b.label())
+                            .clicked()
+                        {
+                            self.ui_brightness = b;
+                        }
+                    }
+                });
+
+                ui.add_space(10.0);
+                ui.label(
+                    egui::RichText::new(format!("ACCENT — {}", self.ui_accent.label().to_uppercase()))
+                        .size(10.0)
+                        .strong()
+                        .color(palette.text_muted),
+                );
+                ui.add_space(4.0);
+                ui.horizontal(|ui| {
+                    for a in Accent::ALL {
+                        let swatch = if palette.dark { a.color() } else { a.light_surface_color() };
+                        let selected = self.ui_accent == a;
+                        let (rect, resp) = ui.allocate_exact_size(Vec2::new(34.0, 24.0), egui::Sense::click());
+                        ui.painter().rect_filled(rect, egui::CornerRadius::same(6), swatch);
+                        if selected {
+                            ui.painter().rect_stroke(
+                                rect.expand(2.0),
+                                egui::CornerRadius::same(7),
+                                Stroke::new(2.0_f32, palette.text_primary),
+                                egui::StrokeKind::Outside,
+                            );
+                            ui.painter().text(
+                                rect.center(),
+                                egui::Align2::CENTER_CENTER,
+                                icons::CHECK,
+                                egui::FontId::proportional(12.0),
+                                contrast_text_on(swatch),
+                            );
+                        }
+                        if resp.on_hover_text(a.label()).clicked() {
+                            self.ui_accent = a;
+                        }
+                    }
+                });
+
+                ui.add_space(10.0);
+                ui.label(egui::RichText::new("WORKSPACE MODE").size(10.0).strong().color(palette.text_muted));
+                ui.add_space(3.0);
+                egui::Grid::new("screen_mode_grid")
+                    .num_columns(2)
+                    .spacing([6.0, 6.0])
+                    .show(ui, |ui| {
+                        let col_w = ((ui.available_width() - 6.0) / 2.0).max(110.0);
+                        for (idx, m) in ScreenMode::ALL.iter().enumerate() {
+                            let active = self.screen_mode == *m;
+                            let btn = egui::Button::new(
+                                egui::RichText::new(m.label())
+                                    .size(11.0)
+                                    .color(if active { palette.on_accent } else { palette.text_primary }),
+                            )
+                            .fill(if active { palette.accent } else { palette.card_bg });
+                            if ui.add_sized([col_w, 26.0], btn).clicked() {
+                                self.screen_mode = *m;
+                                if *m == ScreenMode::FullScreen || *m == ScreenMode::Presentation {
+                                    self.show_appearance_popover = false;
+                                }
+                            }
+                            if idx % 2 == 1 {
+                                ui.end_row();
+                            }
+                        }
+                    });
+            });
+    }
+
+    fn render_header(&mut self, ctx: &egui::Context, palette: &ThemePalette) {
+        egui::TopBottomPanel::top("header_panel")
+            .frame(
+                egui::Frame::NONE
+                    .fill(palette.header_bg)
+                    .stroke(Stroke::new(1.0_f32, palette.divider))
+                    .inner_margin(egui::Margin::symmetric(14, 7)),
+            )
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    // Brand wordmark + quick Open SVG action
+                    ui.label(egui::RichText::new("PLOTTER").strong().size(15.5).color(palette.accent));
+                    ui.label(egui::RichText::new("Studio").size(14.5).color(palette.text_secondary));
+                    ui.label(
+                        egui::RichText::new(concat!("v", env!("CARGO_PKG_VERSION")))
+                            .monospace()
+                            .size(10.5)
+                            .color(palette.text_muted),
+                    );
+
+                    ui.add_space(8.0);
+                    if ui
+                        .button(format!("{} Open SVG", icons::FOLDER_OPEN))
+                        .on_hover_text("Open SVG file(s) (Ctrl+O)")
+                        .clicked()
+                    {
+                        self.open_multi_file_dialog();
+                    }
+
+                    // Right-aligned status, emergency stop, and workspace controls
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        // Emergency Stop Button
+                        let halt_btn = egui::Button::new(
+                            egui::RichText::new(format!("{} STOP", icons::STOP))
+                                .color(Color32::WHITE)
+                                .strong()
+                                .size(11.5),
+                        )
+                        .fill(Color32::from_rgb(220, 38, 38));
+                        if ui
+                            .add(halt_btn)
+                            .on_hover_text("Emergency halt: immediately stops cutter and lifts blade (Space while cutting)")
+                            .clicked()
+                        {
+                            self.confirm_action = Some(ConfirmAction::EmergencyStop);
+                        }
+
+                        // Clickable Connection Status Pill
+                        let (pill_bg, dot_color, status_text) = self.connection_state(palette);
+                        let conn_btn = egui::Button::new(
+                            egui::RichText::new(format!("{} {}", icons::PLUG, status_text))
+                                .size(11.0)
+                                .strong()
+                                .color(dot_color),
+                        )
+                        .fill(pill_bg)
+                        .stroke(Stroke::new(1.0_f32, dot_color.linear_multiply(0.45)))
+                        .corner_radius(egui::CornerRadius::same(6));
+                        if ui
+                            .add(conn_btn)
+                            .on_hover_text(if self.selected_port.is_empty() {
+                                "No serial device selected — click to scan ports".to_string()
+                            } else {
+                                format!("Port: {} ({} baud, {}) — click to reconnect", self.selected_port, self.baud, self.flow_mode)
+                            })
+                            .clicked()
+                        {
+                            if self.selected_port.is_empty() {
+                                self.refresh_ports();
+                            } else {
+                                self.reconnect_device();
+                            }
+                        }
+
+                        ui.separator();
+
+                        // View & Appearance popover toggle
+                        let theme_icon = if palette.dark { icons::MOON } else { icons::SUN };
+                        let view_btn = egui::Button::new(
+                            egui::RichText::new(format!("{} View", theme_icon))
+                                .size(11.5)
+                                .color(if self.show_appearance_popover {
+                                    palette.on_accent
+                                } else {
+                                    palette.text_primary
+                                }),
+                        )
+                        .fill(if self.show_appearance_popover {
+                            palette.accent
+                        } else {
+                            palette.card_bg
+                        });
+                        if ui
+                            .add(view_btn)
+                            .on_hover_text("Theme brightness, accent color, and screen mode")
+                            .clicked()
+                        {
+                            self.show_appearance_popover = !self.show_appearance_popover;
+                        }
+
+                        ui.toggle_value(&mut self.developer_mode, format!("{} Dev", icons::GEAR))
+                            .on_hover_text("Show calibration, baud/flow, and blade test tools");
+                        ui.toggle_value(&mut self.show_console_log, format!("{} Log", icons::TERMINAL_WINDOW))
+                            .on_hover_text("Toggle serial terminal log drawer");
+                        ui.toggle_value(&mut self.show_machine_panel, format!("{} Machine", icons::SLIDERS))
+                            .on_hover_text("Show/hide right Machine Pendant panel");
+                        ui.toggle_value(&mut self.show_design_panel, format!("{} Design", icons::STACK))
+                            .on_hover_text("Show/hide left Design & Cut Studio panel");
+                    });
+                });
+            });
+    }
+
+    fn render_status_bar(&mut self, ctx: &egui::Context, palette: &ThemePalette) {
+        egui::TopBottomPanel::bottom("bottom_status_bar")
+            .frame(
+                egui::Frame::NONE
+                    .fill(palette.header_bg)
+                    .stroke(Stroke::new(1.0_f32, palette.divider))
+                    .inner_margin(egui::Margin::symmetric(14, 6)),
+            )
+            .show(ctx, |ui| {
+                if self.show_console_log {
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            egui::RichText::new(format!("{} Serial Console", icons::TERMINAL_WINDOW))
+                                .strong()
+                                .size(11.5)
+                                .color(palette.text_primary),
+                        );
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui.small_button(icons::X).on_hover_text("Close Console").clicked() {
+                                self.show_console_log = false;
+                            }
+                            if ui.small_button("Clear").clicked() {
+                                self.status_log.clear();
+                            }
+                        });
+                    });
+                    egui::ScrollArea::vertical()
+                        .max_height(105.0)
+                        .stick_to_bottom(true)
+                        .show(ui, |ui| {
+                            for line in &self.status_log {
+                                let color = if line.starts_with("[Error]") || line.starts_with("[Blocked]") {
+                                    palette.danger
+                                } else if line.starts_with("[Success]") || line.starts_with("[Machine] Connected") {
+                                    palette.success
+                                } else if line.starts_with("[Machine]") || line.starts_with("[DRY RUN]") {
+                                    palette.info
+                                } else if line.starts_with("[Warning]") {
+                                    palette.warning
+                                } else {
+                                    palette.text_secondary
+                                };
+                                ui.label(egui::RichText::new(line).monospace().size(11.0).color(color));
+                            }
+                        });
+                    ui.separator();
+                }
+
+                ui.horizontal(|ui| {
+                    let last_log = self.status_log.last().map(|s| s.as_str()).unwrap_or("Ready.");
+                    let dot_color = if last_log.starts_with("[Error]") || last_log.starts_with("[Blocked]") {
+                        palette.danger
+                    } else if last_log.starts_with("[Success]") || last_log.starts_with("[Machine] Connected") {
+                        palette.success
+                    } else if last_log.starts_with("[Warning]") {
+                        palette.warning
+                    } else {
+                        palette.info
+                    };
+                    let (dot_rect, _) = ui.allocate_exact_size(Vec2::splat(8.0), egui::Sense::hover());
+                    ui.painter().circle_filled(dot_rect.center(), 3.5, dot_color);
+                    ui.label(egui::RichText::new(last_log).size(11.5).color(palette.text_primary));
+
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.label(
+                            egui::RichText::new(format!("{} baud · {}", self.baud, self.flow_mode))
+                                .monospace()
+                                .size(10.5)
+                                .color(palette.text_muted),
+                        );
+                        ui.separator();
+                        let cut_dist = {
+                            self.ensure_transform_computed();
+                            RedsailGuiApp::total_cut_length_mm(self.machine_cache.as_ref().unwrap())
+                        };
+                        ui.label(
+                            egui::RichText::new(format!("Cut Length: {:.1} mm", cut_dist))
+                                .monospace()
+                                .size(11.0)
+                                .color(palette.accent),
+                        );
+                    });
+                });
+            });
+    }
+
+    fn render_design_panel(&mut self, ctx: &egui::Context, palette: &ThemePalette) {
+        egui::SidePanel::left("control_panel")
+            .default_width(325.0)
+            .min_width(295.0)
+            .max_width(480.0)
+            .frame(
+                egui::Frame::NONE
+                    .fill(palette.panel_bg)
+                    .stroke(Stroke::new(1.0_f32, palette.divider))
+                    .inner_margin(egui::Margin::symmetric(10, 8)),
+            )
+            .show(ctx, |ui| {
+                // Top segmented tabs: Design & Layout | Cut & Material
+                egui::Frame::NONE
+                    .fill(palette.sub_surface_bg)
+                    .stroke(Stroke::new(1.0_f32, palette.card_stroke))
+                    .corner_radius(egui::CornerRadius::same(7))
+                    .inner_margin(egui::Margin::same(3))
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            let tab_w = ((ui.available_width() - 6.0) / 2.0).max(80.0);
+                            for (tab, icon, label) in [
+                                (StudioTab::Design, icons::STACK, "Design & Layout"),
+                                (StudioTab::Cut, icons::SLIDERS, "Cut & Material"),
+                            ] {
+                                let active = self.studio_tab == tab;
+                                let btn = egui::Button::new(
+                                    egui::RichText::new(format!("{} {}", icon, label))
+                                        .size(11.5)
+                                        .strong()
+                                        .color(if active { palette.on_accent } else { palette.text_secondary }),
+                                )
+                                .fill(if active { palette.accent } else { Color32::TRANSPARENT })
+                                .stroke(Stroke::NONE)
+                                .corner_radius(egui::CornerRadius::same(5));
+                                if ui.add_sized([tab_w, 26.0], btn).clicked() {
+                                    self.studio_tab = tab;
+                                }
+                            }
+                        });
+                    });
+
+                ui.add_space(6.0);
+
+                // Pinned bottom job execution dock (always visible, never scrolls off-screen).
+                egui::TopBottomPanel::bottom("design_job_dock")
+                    .frame(
+                        egui::Frame::NONE
+                            .fill(palette.panel_bg)
+                            .inner_margin(egui::Margin {
+                                left: 0,
+                                right: 0,
+                                top: 6,
+                                bottom: 2,
+                            }),
+                    )
+                    .show_inside(ui, |ui| {
+                        ui.separator();
+                        ui.add_space(4.0);
+                        self.render_job_dock(ui, palette);
+                    });
+
+                // Scrollable studio body
+                egui::ScrollArea::vertical()
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        match self.studio_tab {
+                            StudioTab::Design => self.render_design_tab(ui, palette),
+                            StudioTab::Cut => self.render_cut_settings_tab(ui, palette),
+                        }
+                        ui.add_space(4.0);
+                    });
+            });
+    }
+
+    fn render_design_tab(&mut self, ui: &mut egui::Ui, palette: &ThemePalette) {
+        // --- Card 1: Artwork & Layers ---
+        panel_card(ui, palette, |ui| {
+            ui.horizontal(|ui| {
+                ui.label(
+                    egui::RichText::new(format!("{} Artwork & Layers", icons::FOLDER_OPEN))
+                        .strong()
+                        .size(12.5)
+                        .color(palette.text_primary),
+                );
+                let tot_files = self.loaded_docs.len();
+                let sel_p = self.selected_paths_count();
+                let tot_p = self.total_paths_count();
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    egui::Frame::NONE
+                        .fill(palette.accent_soft)
+                        .corner_radius(egui::CornerRadius::same(5))
+                        .inner_margin(egui::Margin::symmetric(6, 2))
+                        .show(ui, |ui| {
+                            ui.label(
+                                egui::RichText::new(format!("{} files · {}/{}", tot_files, sel_p, tot_p))
+                                    .monospace()
+                                    .size(10.5)
+                                    .strong()
+                                    .color(palette.accent),
+                            );
+                        });
+                });
+            });
+
+            ui.add_space(6.0);
+
+            ui.horizontal(|ui| {
+                let clear_w = if self.loaded_docs.is_empty() { 0.0 } else { 70.0 };
+                let browse_w = (ui.available_width() - if clear_w > 0.0 { clear_w + 6.0 } else { 0.0 }).max(100.0);
+                if ui
+                    .add_sized(
+                        [browse_w, 28.0],
+                        egui::Button::new(format!("{} Browse SVGs…", icons::FOLDER_OPEN)),
+                    )
+                    .on_hover_text("Select one or multiple SVG files (Ctrl+O)")
+                    .clicked()
+                {
+                    self.open_multi_file_dialog();
+                }
+                if !self.loaded_docs.is_empty()
+                    && ui
+                        .add_sized([clear_w, 28.0], egui::Button::new("Clear"))
+                        .on_hover_text("Remove all loaded SVG files")
+                        .clicked()
+                {
+                    self.confirm_action = Some(ConfirmAction::ClearAllDocuments);
+                }
+            });
+
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                let input_w = (ui.available_width() - 56.0).max(80.0);
+                let edit_resp = ui.add_sized(
+                    [input_w, 24.0],
+                    egui::TextEdit::singleline(&mut self.svg_path_input)
+                        .hint_text("Path or test_cut.svg…"),
+                );
+                let enter_pressed =
+                    edit_resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                if ui.add_sized([50.0, 24.0], egui::Button::new("Load")).clicked() || enter_pressed {
+                    self.load_svg();
+                }
+            });
+
+            if self.developer_mode {
+                ui.add_space(3.0);
+                ui.horizontal(|ui| {
+                    ui.label(egui::RichText::new("Samples:").size(10.5).color(palette.text_muted));
+                    if ui.small_button("+ Test Cut").on_hover_text("Add embedded calibration square & circle").clicked() {
+                        self.add_svg_content(EMBEDDED_TEST_CUT_SVG, "test_cut.svg", None);
+                    }
+                    if ui.small_button("+ Axis Test").on_hover_text("Add embedded axis orientation glyph").clicked() {
+                        self.add_svg_content(EMBEDDED_AXIS_TEST_SVG, "axis_test.svg", None);
+                    }
+                });
+            }
+
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                ui.label(egui::RichText::new("Select:").size(11.0).color(palette.text_muted));
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui.small_button("Invert").on_hover_text("Invert selection").clicked() {
+                        self.invert_selection();
+                    }
+                    if ui.small_button("None").on_hover_text("Deselect all (Ctrl+Shift+A)").clicked() {
+                        self.select_all(false);
+                    }
+                    if ui.small_button("All").on_hover_text("Select all (Ctrl+A)").clicked() {
+                        self.select_all(true);
+                    }
+                });
+            });
+
+            ui.add_space(4.0);
+            ui.separator();
+            ui.add_space(2.0);
+
+            egui::ScrollArea::vertical()
+                .id_salt("layers_tree_scroll")
+                .max_height(185.0)
+                .show(ui, |ui| {
+                    if self.loaded_docs.is_empty() {
+                        ui.add_space(8.0);
+                        ui.vertical_centered(|ui| {
+                            ui.label(
+                                egui::RichText::new("No SVGs loaded yet")
+                                    .size(11.5)
+                                    .color(palette.text_secondary),
+                            );
+                            ui.label(
+                                egui::RichText::new("Drop files onto canvas or click Browse SVGs")
+                                    .size(10.5)
+                                    .color(palette.text_muted),
+                            );
+                        });
+                        ui.add_space(8.0);
+                    } else {
+                        let mut remove_idx = None;
+                        let mut tree_dirty = false;
+                        for (idx, doc) in self.loaded_docs.iter_mut().enumerate() {
+                            let d_total = doc.total_paths();
+                            let d_sel = doc.selected_paths();
+                            let is_all = d_sel == d_total && d_total > 0;
+                            let is_none = d_sel == 0;
+
+                            ui.horizontal(|ui| {
+                                let arrow = if doc.expanded { icons::CARET_DOWN } else { icons::CARET_RIGHT };
+                                if ui.small_button(arrow).clicked() {
+                                    doc.expanded = !doc.expanded;
+                                }
+
+                                let mut checked = is_all;
+                                if dot_checkbox(ui, palette, &mut checked, "").clicked() {
+                                    doc.set_selected_recursive(!is_all);
+                                    self.transform_dirty = true;
+                                }
+
+                                let doc_color = if is_all {
+                                    palette.accent
+                                } else if is_none {
+                                    palette.text_muted
+                                } else {
+                                    palette.warning
+                                };
+
+                                ui.label(
+                                    egui::RichText::new(format!("{} {}", icons::FILE_SVG, doc.filename))
+                                        .strong()
+                                        .size(11.5)
+                                        .color(if is_none { palette.text_muted } else { palette.text_primary }),
+                                );
+
+                                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                    if ui.small_button(icons::TRASH).on_hover_text("Remove this file").clicked() {
+                                        remove_idx = Some(idx);
+                                    }
+                                    ui.label(
+                                        egui::RichText::new(format!("{}/{}", d_sel, d_total))
+                                            .monospace()
+                                            .size(10.5)
+                                            .color(doc_color),
+                                    );
+                                });
+                            });
+
+                            if doc.expanded {
+                                for sub_grp in &mut doc.root_group.groups {
+                                    render_group_item(ui, sub_grp, 1, &mut tree_dirty, palette);
+                                }
+                                for path in &mut doc.root_group.paths {
+                                    render_path_item(ui, path, 1, &mut tree_dirty, palette);
+                                }
+                            }
+                        }
+
+                        if tree_dirty {
+                            self.transform_dirty = true;
+                        }
+                        if let Some(i) = remove_idx {
+                            self.loaded_docs.remove(i);
+                            self.update_dimensions_from_docs();
+                            self.log("Removed file from project.".to_string());
+                        }
+                    }
+                });
+        });
+
+        ui.add_space(6.0);
+
+        // --- Card 2: Size & Placement ---
+        panel_card(ui, palette, |ui| {
+            ui.horizontal(|ui| {
+                ui.label(
+                    egui::RichText::new(format!("{} Size & Placement", icons::RULER))
+                        .strong()
+                        .size(12.5)
+                        .color(palette.text_primary),
+                );
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let lock_label = if self.lock_aspect_ratio {
+                        format!("{} Lock", icons::LOCK)
+                    } else {
+                        format!("{} Free", icons::LOCK_OPEN)
+                    };
+                    if ui
+                        .selectable_label(self.lock_aspect_ratio, lock_label)
+                        .on_hover_text("Lock width/height aspect ratio")
+                        .clicked()
+                    {
+                        self.lock_aspect_ratio = !self.lock_aspect_ratio;
+                        self.transform_dirty = true;
+                    }
+                });
+            });
+
+            ui.add_space(6.0);
+
+            egui::Grid::new("size_position_grid")
+                .num_columns(4)
+                .spacing([8.0, 6.0])
+                .show(ui, |ui| {
+                    ui.label(egui::RichText::new("Width").size(11.5).color(palette.text_secondary))
+                        .on_hover_text("Artwork width in millimetres");
+                    let w_resp = ui.add(
+                        egui::DragValue::new(&mut self.custom_width_mm)
+                            .speed(0.5)
+                            .range(1.0..=2000.0)
+                            .max_decimals(1)
+                            .suffix(" mm"),
+                    );
+                    if w_resp.changed() {
+                        self.transform_dirty = true;
+                        if self.lock_aspect_ratio && self.orig_width_mm > 0.0 {
+                            let ratio = self.custom_width_mm / self.orig_width_mm;
+                            self.custom_height_mm = (self.orig_height_mm * ratio * 10.0).round() / 10.0;
+                            self.scale = ratio;
+                        }
+                    }
+
+                    ui.label(egui::RichText::new("Height").size(11.5).color(palette.text_secondary))
+                        .on_hover_text("Artwork height in millimetres");
+                    let h_resp = ui.add(
+                        egui::DragValue::new(&mut self.custom_height_mm)
+                            .speed(0.5)
+                            .range(1.0..=2000.0)
+                            .max_decimals(1)
+                            .suffix(" mm"),
+                    );
+                    if h_resp.changed() {
+                        self.transform_dirty = true;
+                        if self.lock_aspect_ratio && self.orig_height_mm > 0.0 {
+                            let ratio = self.custom_height_mm / self.orig_height_mm;
+                            self.custom_width_mm = (self.orig_width_mm * ratio * 10.0).round() / 10.0;
+                            self.scale = ratio;
+                        }
+                    }
+                    ui.end_row();
+
+                    ui.label(egui::RichText::new("Offset X").size(11.5).color(palette.text_secondary))
+                        .on_hover_text("Horizontal offset from plotter origin");
+                    let px_resp = ui.add(
+                        egui::DragValue::new(&mut self.pos_x_mm)
+                            .speed(0.5)
+                            .range(0.0..=2000.0)
+                            .max_decimals(1)
+                            .suffix(" mm"),
+                    );
+
+                    ui.label(egui::RichText::new("Offset Y").size(11.5).color(palette.text_secondary))
+                        .on_hover_text("Vertical offset from plotter origin");
+                    let py_resp = ui.add(
+                        egui::DragValue::new(&mut self.pos_y_mm)
+                            .speed(0.5)
+                            .range(0.0..=5000.0)
+                            .max_decimals(1)
+                            .suffix(" mm"),
+                    );
+
+                    if px_resp.changed() || py_resp.changed() {
+                        self.transform_dirty = true;
+                    }
+                    ui.end_row();
+                });
+
+            if self.developer_mode || self.pos_x_mm != 0.0 || self.pos_y_mm != 0.0 {
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    if self.developer_mode {
+                        dot_checkbox(ui, palette, &mut self.pos_active_only, "Active Cut Only")
+                            .on_hover_text("Position offsets and origin zeroing apply only to selected paths");
+                    }
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if (self.pos_x_mm != 0.0 || self.pos_y_mm != 0.0)
+                            && ui.small_button("Reset 0,0").on_hover_text("Reset position offsets to 0,0").clicked()
+                        {
+                            self.pos_x_mm = 0.0;
+                            self.pos_y_mm = 0.0;
+                            self.transform_dirty = true;
+                        }
+                    });
+                });
+            }
+        });
+
+        ui.add_space(6.0);
+
+        // --- Card 3: Weeding & Orientation ---
+        panel_card(ui, palette, |ui| {
+            ui.horizontal(|ui| {
+                let weeding_changed = dot_checkbox(ui, palette, &mut self.add_weeding_box, "Weeding Border").changed();
+                if weeding_changed {
+                    self.transform_dirty = true;
+                }
+                if self.add_weeding_box {
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.label(
+                            egui::RichText::new(format!("{:.1} mm margin", self.weeding_margin))
+                                .monospace()
+                                .size(10.5)
+                                .color(palette.weeding_box),
+                        );
+                    });
+                }
+            });
+
+            if self.add_weeding_box {
+                ui.add_space(4.0);
+                if ui
+                    .add(
+                        egui::Slider::new(&mut self.weeding_margin, 1.0..=25.0)
+                            .step_by(0.5)
+                            .text("Margin (mm)"),
+                    )
+                    .changed()
+                {
+                    self.transform_dirty = true;
+                }
+            }
+
+            ui.add_space(4.0);
+            ui.separator();
+            ui.add_space(4.0);
+
+            // WYSIWYG Design Orientation (updates both Canvas preview and Machine cut)
+            ui.horizontal(|ui| {
+                ui.label(
+                    egui::RichText::new("Rotate")
+                        .size(11.5)
+                        .strong()
+                        .color(palette.text_secondary),
+                );
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let btn_w = 42.0;
+                    for rot in DesignRotation::ALL.into_iter().rev() {
+                        let active = self.design_rotation == rot;
+                        let btn = egui::Button::new(
+                            egui::RichText::new(rot.label())
+                                .size(11.0)
+                                .color(if active { palette.on_accent } else { palette.text_primary }),
+                        )
+                        .fill(if active { palette.accent } else { palette.sub_surface_bg })
+                        .corner_radius(egui::CornerRadius::same(5));
+                        if ui.add_sized([btn_w, 24.0], btn).clicked() {
+                            self.design_rotation = rot;
+                            self.transform_dirty = true;
+                        }
+                    }
+                });
+            });
+
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                ui.label(
+                    egui::RichText::new("Mirror")
+                        .size(11.5)
+                        .strong()
+                        .color(palette.text_secondary),
+                );
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let v_btn = egui::Button::new(
+                        egui::RichText::new("Vertical")
+                            .size(11.0)
+                            .color(if self.design_mirror_v { palette.on_accent } else { palette.text_primary }),
+                    )
+                    .fill(if self.design_mirror_v { palette.accent } else { palette.sub_surface_bg })
+                    .corner_radius(egui::CornerRadius::same(5));
+                    if ui
+                        .add_sized([74.0, 24.0], v_btn)
+                        .on_hover_text("Flip design vertically on both canvas and cut")
+                        .clicked()
+                    {
+                        self.design_mirror_v = !self.design_mirror_v;
+                        self.transform_dirty = true;
+                    }
+
+                    let h_btn = egui::Button::new(
+                        egui::RichText::new("Horizontal")
+                            .size(11.0)
+                            .color(if self.design_mirror_h { palette.on_accent } else { palette.text_primary }),
+                    )
+                    .fill(if self.design_mirror_h { palette.accent } else { palette.sub_surface_bg })
+                    .corner_radius(egui::CornerRadius::same(5));
+                    if ui
+                        .add_sized([82.0, 24.0], h_btn)
+                        .on_hover_text("Mirror horizontally for HTV / heat-transfer vinyl (updates canvas & cut)")
+                        .clicked()
+                    {
+                        self.design_mirror_h = !self.design_mirror_h;
+                        self.transform_dirty = true;
+                    }
+                });
+            });
+
+            if self.developer_mode {
+                ui.add_space(4.0);
+                ui.separator();
+                ui.add_space(2.0);
+
+                ui.collapsing("Plotter Hardware Axis Calibration", |ui| {
+                    let is_redsail_std = self.machine_flip_x && self.machine_flip_y && self.machine_swap_xy;
+                    let is_direct = !self.machine_flip_x && !self.machine_flip_y && !self.machine_swap_xy;
+
+                    ui.horizontal(|ui| {
+                        let w = ((ui.available_width() - 6.0) / 2.0).max(80.0);
+                        let std_btn = egui::Button::new(
+                            egui::RichText::new("Redsail Std")
+                                .size(11.0)
+                                .color(if is_redsail_std { palette.on_accent } else { palette.text_primary }),
+                        )
+                        .fill(if is_redsail_std { palette.accent } else { palette.sub_surface_bg });
+                        if ui
+                            .add_sized([w, 24.0], std_btn)
+                            .on_hover_text("Match Precision Jog: Feed+=+X, Left=+Y, Origin=Bottom-Right (Swap X/Y + Flip X + Flip Y)")
+                            .clicked()
+                        {
+                            self.machine_flip_x = true;
+                            self.machine_flip_y = true;
+                            self.machine_swap_xy = true;
+                            self.transform_dirty = true;
+                        }
+
+                        let dir_btn = egui::Button::new(
+                            egui::RichText::new("Direct 1:1")
+                                .size(11.0)
+                                .color(if is_direct { palette.on_accent } else { palette.text_primary }),
+                        )
+                        .fill(if is_direct { palette.accent } else { palette.sub_surface_bg });
+                        if ui
+                            .add_sized([w, 24.0], dir_btn)
+                            .on_hover_text("No hardware axis swap or flip")
+                            .clicked()
+                        {
+                            self.machine_flip_x = false;
+                            self.machine_flip_y = false;
+                            self.machine_swap_xy = false;
+                            self.transform_dirty = true;
+                        }
+                    });
+
+                    ui.add_space(4.0);
+                    ui.horizontal(|ui| {
+                        let mf_x = dot_checkbox(ui, palette, &mut self.machine_flip_x, "Flip X").changed();
+                        let mf_y = dot_checkbox(ui, palette, &mut self.machine_flip_y, "Flip Y").changed();
+                        let mf_s = dot_checkbox(ui, palette, &mut self.machine_swap_xy, "Swap X/Y").changed();
+                        if mf_x || mf_y || mf_s {
+                            self.transform_dirty = true;
+                        }
+                    });
+
+                    ui.add_space(4.0);
+                    dot_checkbox(ui, palette, &mut self.preview_machine_axes, "Preview Raw Machine HP-GL")
+                        .on_hover_text("Show hardware-calibrated HP-GL coordinates on the canvas");
+
+                    ui.add_space(4.0);
+                    if dot_checkbox(ui, palette, &mut self.normalize_origin, "Auto-Zero Origin").changed() {
+                        self.transform_dirty = true;
+                    }
+                });
+            }
+        });
+    }
+
+    fn render_cut_settings_tab(&mut self, ui: &mut egui::Ui, palette: &ThemePalette) {
+        // --- Card 1: Material Preset ---
+        panel_card(ui, palette, |ui| {
+            ui.label(
+                egui::RichText::new(format!("{} Material Preset", icons::SLIDERS))
+                    .strong()
+                    .size(12.5)
+                    .color(palette.text_primary),
+            );
+            ui.add_space(5.0);
+
+            egui::ComboBox::from_id_salt("material_preset_combo")
+                .selected_text(self.selected_preset.name())
+                .width(ui.available_width() - 4.0)
+                .show_ui(ui, |ui| {
+                    for preset in MaterialPreset::all() {
+                        let (sp, fo, off) = preset.settings();
+                        let label = format!("{}  ({:.2} mm)", preset.name(), off);
+                        if ui.selectable_value(&mut self.selected_preset, *preset, label).clicked()
+                            && *preset != MaterialPreset::Custom
+                        {
+                            self.speed = sp;
+                            self.force = fo;
+                            self.blade_offset = off;
+                            self.transform_dirty = true;
+                            self.log(format!(
+                                "Applied preset: {} (Offset: {:.2} mm · Set panel near {} cm/s, {} g)",
+                                preset.name(),
+                                off,
+                                sp,
+                                fo
+                            ));
+                        }
+                    }
+                });
+        });
+
+        ui.add_space(6.0);
+
+        // --- Card 2: Cut Parameters ---
+        panel_card(ui, palette, |ui| {
+            ui.label(
+                egui::RichText::new("Blade & Motion Parameters")
+                    .strong()
+                    .size(12.5)
+                    .color(palette.text_primary),
+            );
+            ui.add_space(5.0);
+
+            if ui
+                .add(
+                    egui::Slider::new(&mut self.blade_offset, 0.0..=1.0)
+                        .step_by(0.05)
+                        .text("Blade Offset (mm)"),
+                )
+                .changed()
+            {
+                self.selected_preset = MaterialPreset::Custom;
+                self.transform_dirty = true;
+            }
+
+            if ui
+                .add(
+                    egui::Slider::new(&mut self.flatten_tolerance, 0.005..=0.20)
+                        .step_by(0.005)
+                        .text("Curve Tol (mm)"),
+                )
+                .on_hover_text("Lower = smoother curves with more points (0.01–0.02 mm recommended). Re-load SVGs to apply.")
+                .changed()
+            {
+                self.transform_dirty = true;
+                self.log(format!(
+                    "Curve tolerance set to {:.3} mm — re-load SVGs to apply.",
+                    self.flatten_tolerance
+                ));
+            }
+
+            ui.add(
+                egui::Slider::new(&mut self.machine_speed_mms, 5..=400)
+                    .text("Machine Speed (mm/s)"),
+            )
+            .on_hover_text("Actual speed set on your plotter panel (mm/s). Keeps buffer pacing and return-home timing synced.");
+
+            ui.add_space(4.0);
+            ui.label(
+                egui::RichText::new("Speed & blade force are controlled on your plotter LCD panel.")
+                    .size(10.0)
+                    .color(palette.text_muted),
+            );
+
+            if self.developer_mode {
+                ui.add_space(6.0);
+                ui.separator();
+                ui.add_space(4.0);
+                ui.label(
+                    egui::RichText::new("Advanced Pacing & Limits")
+                        .strong()
+                        .size(11.5)
+                        .color(palette.text_secondary),
+                );
+                ui.add_space(3.0);
+
+                ui.add(
+                    egui::Slider::new(&mut self.curve_delay_ms, 0..=40)
+                        .text("Curve Buffer (+ms)"),
+                )
+                .on_hover_text("Extra pause per 64-byte chunk (keep 0 ms for standard 10 ms pacing).");
+
+                if ui
+                    .add(
+                        egui::Slider::new(&mut self.max_cut_width, 50.0..=2000.0)
+                            .step_by(10.0)
+                            .text("Max Width (mm)"),
+                    )
+                    .changed()
+                {
+                    self.selected_preset = MaterialPreset::Custom;
+                    self.transform_dirty = true;
+                }
+
+                if ui
+                    .add(
+                        egui::Slider::new(&mut self.min_feature, 0.0..=5.0)
+                            .step_by(0.05)
+                            .text("Min Feature (mm)"),
+                    )
+                    .changed()
+                {
+                    self.selected_preset = MaterialPreset::Custom;
+                    self.transform_dirty = true;
+                }
+            }
+        });
+
+        ui.add_space(6.0);
+
+        // --- Card 3: Pre-Cut Summary ---
+        panel_card(ui, palette, |ui| {
+            ui.label(
+                egui::RichText::new("Job Readiness Summary")
+                    .strong()
+                    .size(12.5)
+                    .color(palette.text_primary),
+            );
+            ui.add_space(5.0);
+
+            let (w_mm, h_mm) = self.active_canvas_dimensions();
+            let sel_p = self.selected_paths_count();
+            let tot_p = self.total_paths_count();
+            let cut_dist = self
+                .machine_cache
+                .as_ref()
+                .map(RedsailGuiApp::total_cut_length_mm)
+                .unwrap_or(0.0);
+
+            egui::Grid::new("job_summary_grid")
+                .num_columns(2)
+                .spacing([12.0, 4.0])
+                .show(ui, |ui| {
+                    ui.label(egui::RichText::new("Selected Paths").size(11.0).color(palette.text_muted));
+                    ui.label(
+                        egui::RichText::new(format!("{} / {}", sel_p, tot_p))
+                            .monospace()
+                            .size(11.0)
+                            .color(if sel_p > 0 { palette.success } else { palette.danger }),
+                    );
+                    ui.end_row();
+
+                    ui.label(egui::RichText::new("Cut Dimensions").size(11.0).color(palette.text_muted));
+                    ui.label(
+                        egui::RichText::new(format!("{:.1} × {:.1} mm", w_mm, h_mm))
+                            .monospace()
+                            .size(11.0)
+                            .color(palette.text_primary),
+                    );
+                    ui.end_row();
+
+                    ui.label(egui::RichText::new("Total Cut Length").size(11.0).color(palette.text_muted));
+                    ui.label(
+                        egui::RichText::new(format!("{:.1} mm", cut_dist))
+                            .monospace()
+                            .size(11.0)
+                            .color(palette.text_primary),
+                    );
+                    ui.end_row();
+
+                    ui.label(egui::RichText::new("Weeding Frame").size(11.0).color(palette.text_muted));
+                    ui.label(
+                        egui::RichText::new(if self.add_weeding_box {
+                            format!("On (+{:.1} mm)", self.weeding_margin)
+                        } else {
+                            "Off".to_string()
+                        })
+                        .monospace()
+                        .size(11.0)
+                        .color(if self.add_weeding_box { palette.weeding_box } else { palette.text_muted }),
+                    );
+                    ui.end_row();
+                });
+        });
+    }
+
+    fn render_job_dock(&mut self, ui: &mut egui::Ui, palette: &ThemePalette) {
+        // Quick summary pill — clicking switches to Cut & Material tab.
+        let summary_btn = egui::Button::new(
+            egui::RichText::new(format!(
+                "{} {} mm/s · {:.2} mm · {:.3} tol",
+                icons::SLIDERS, self.machine_speed_mms, self.blade_offset, self.flatten_tolerance
+            ))
+            .monospace()
+            .size(10.5)
+            .color(palette.text_secondary),
+        )
+        .fill(palette.sub_surface_bg)
+        .stroke(Stroke::new(1.0_f32, palette.card_stroke));
+        if ui
+            .add_sized([ui.available_width(), 22.0], summary_btn)
+            .on_hover_text("Click to edit Blade Offset, Curve Tolerance, and Pacing Speed")
+            .clicked()
+        {
+            self.studio_tab = StudioTab::Cut;
+        }
+
+        ui.add_space(5.0);
+
+        let cut_fill = if self.is_cutting {
+            Color32::from_rgb(180, 120, 0)
+        } else {
+            Color32::from_rgb(22, 163, 74)
+        };
+        let cut_btn = egui::Button::new(
+            egui::RichText::new(if self.is_cutting {
+                "CUTTING IN PROGRESS…".to_string()
+            } else {
+                format!("{} CUT NOW", icons::PLAY)
+            })
+            .color(Color32::WHITE)
+            .strong()
+            .size(13.5),
+        )
+        .fill(cut_fill)
+        .corner_radius(egui::CornerRadius::same(7));
+
+        if ui.add_sized([ui.available_width(), 38.0], cut_btn).clicked() {
+            self.execute_cut(false);
+        }
+
+        ui.add_space(5.0);
+
+        ui.horizontal(|ui| {
+            let count = if self.developer_mode { 3.0 } else { 2.0 };
+            let spacing = (count - 1.0) * 6.0;
+            let btn_w = ((ui.available_width() - spacing) / count).max(40.0);
+
+            if ui
+                .add_sized([btn_w, 28.0], egui::Button::new(format!("{} Dry Run", icons::EYE)))
+                .on_hover_text("Simulate cut trajectory without sending to hardware")
+                .clicked()
+            {
+                self.execute_cut(true);
+            }
+
+            if ui
+                .add_sized([btn_w, 28.0], egui::Button::new(format!("{} Trace Box", icons::SQUARE)))
+                .on_hover_text("Trace outer rectangle with blade lifted (PU) to verify vinyl alignment")
+                .clicked()
+            {
+                self.execute_test_box();
+            }
+
+            if self.developer_mode
+                && ui
+                    .add_sized([btn_w, 28.0], egui::Button::new(format!("{} Test Cut", icons::SCISSORS)))
+                    .on_hover_text("Cut small calibration pattern (square & circle)")
+                    .clicked()
+            {
+                self.execute_test_pattern();
+            }
+        });
+
+        if self.is_cutting {
+            ui.add_space(6.0);
+            let sent = self.cut_progress_bytes;
+            let total = self.cut_total_bytes.max(1);
+            let progress = (sent as f32 / total as f32).clamp(0.0, 1.0);
+            ui.add(
+                egui::ProgressBar::new(progress)
+                    .text(format!("Streaming: {:.0}% ({}/{} B)", progress * 100.0, sent, total)),
+            );
+            ui.add_space(4.0);
+            let cancel_btn = egui::Button::new(
+                egui::RichText::new(format!("{} Cancel Cut", icons::X))
+                    .strong()
+                    .color(Color32::WHITE),
+            )
+            .fill(palette.danger);
+            if ui.add_sized([ui.available_width(), 28.0], cancel_btn).clicked() {
+                self.cancel_cut();
+            }
+        }
+    }
+
+    fn render_machine_panel(&mut self, ctx: &egui::Context, palette: &ThemePalette) {
+        egui::SidePanel::right("machine_control_panel")
+            .default_width(275.0)
+            .min_width(255.0)
+            .max_width(360.0)
+            .frame(
+                egui::Frame::NONE
+                    .fill(palette.panel_bg)
+                    .stroke(Stroke::new(1.0_f32, palette.divider))
+                    .inner_margin(egui::Margin::symmetric(10, 8)),
+            )
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(
+                        egui::RichText::new("Machine Pendant")
+                            .strong()
+                            .size(13.5)
+                            .color(palette.text_primary),
+                    );
+                    let (_, dot_color, status_text) = self.connection_state(palette);
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.label(egui::RichText::new(status_text).size(10.5).strong().color(dot_color));
+                    });
+                });
+                ui.add_space(6.0);
+
+                egui::ScrollArea::vertical()
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        // --- 1. Serial Device ---
+                        panel_card(ui, palette, |ui| {
+                            ui.horizontal(|ui| {
+                                ui.label(
+                                    egui::RichText::new(format!("{} Serial Device", icons::PLUG))
+                                        .strong()
+                                        .size(12.0)
+                                        .color(palette.text_primary),
+                                );
+                                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                    if ui
+                                        .small_button(icons::ARROW_CLOCKWISE)
+                                        .on_hover_text("Refresh serial devices")
+                                        .clicked()
+                                    {
+                                        self.refresh_ports();
+                                    }
+                                    if !self.selected_port.is_empty()
+                                        && ui
+                                            .small_button("Test")
+                                            .on_hover_text("Run Redsail Test Connection (IN;PA;PU;PU0,500;PU0,0;PG;)")
+                                            .clicked()
+                                    {
+                                        self.test_connection();
+                                    }
+                                    if !self.selected_port.is_empty()
+                                        && !self.device_connected
+                                        && ui
+                                            .small_button("Reconnect")
+                                            .on_hover_text("Force-close and reopen the serial port")
+                                            .clicked()
+                                    {
+                                        self.reconnect_device();
+                                    }
+                                });
+                            });
+
+                            ui.add_space(4.0);
+                            let old_port = self.selected_port.clone();
+                            let selected_label = if self.selected_port.is_empty() {
+                                "Select Device…".to_string()
+                            } else {
+                                self.selected_port.clone()
+                            };
+                            egui::ComboBox::from_id_salt("right_panel_port_combo")
+                                .selected_text(selected_label)
+                                .width(ui.available_width() - 4.0)
+                                .show_ui(ui, |ui| {
+                                    if self.ports.is_empty() {
+                                        ui.label(
+                                            egui::RichText::new("No serial devices detected")
+                                                .italics()
+                                                .color(palette.text_muted),
+                                        );
+                                    } else {
+                                        for p in &self.ports {
+                                            let label = if p.is_likely_cutter {
+                                                format!("{} (Cutter)", p.name)
+                                            } else {
+                                                p.name.clone()
+                                            };
+                                            let resp = ui.selectable_value(&mut self.selected_port, p.name.clone(), label);
+                                            if !p.description.is_empty() {
+                                                resp.on_hover_text(&p.description);
+                                            }
+                                        }
+                                    }
+                                });
+                            if self.selected_port != old_port {
+                                self.notify_port_config_changed();
+                            }
+
+                            if self.developer_mode {
+                                ui.add_space(6.0);
+                                ui.horizontal(|ui| {
+                                    ui.label(egui::RichText::new("Baud:").size(11.0).color(palette.text_secondary));
+                                    if ui.radio_value(&mut self.baud, 9600, "9600").changed()
+                                        || ui.radio_value(&mut self.baud, 38400, "38400").changed()
+                                    {
+                                        self.notify_port_config_changed();
+                                    }
+                                });
+
+                                ui.horizontal(|ui| {
+                                    ui.label(egui::RichText::new("Flow:").size(11.0).color(palette.text_secondary));
+                                    let old_flow = self.flow_mode;
+                                    egui::ComboBox::from_id_salt("right_flow_ctrl_combo")
+                                        .selected_text(self.flow_mode.to_string())
+                                        .show_ui(ui, |ui| {
+                                            ui.selectable_value(&mut self.flow_mode, FlowControlMode::None, "Paced");
+                                            ui.selectable_value(&mut self.flow_mode, FlowControlMode::Hardware, "RTS/CTS");
+                                            ui.selectable_value(&mut self.flow_mode, FlowControlMode::Software, "XON/XOFF");
+                                        });
+                                    if self.flow_mode != old_flow {
+                                        self.notify_port_config_changed();
+                                    }
+                                });
+                            }
+                        });
+
+                        ui.add_space(6.0);
+
+                        // --- 2. Digital Readout (DRO) & Positioning ---
+                        panel_card(ui, palette, |ui| {
+                            ui.label(
+                                egui::RichText::new(format!("{} Head Coordinates (DRO)", icons::CROSSHAIR))
+                                    .strong()
+                                    .size(12.0)
+                                    .color(palette.text_primary),
+                            );
+                            ui.add_space(5.0);
+
+                            // Recessed LCD Readout
+                            egui::Frame::NONE
+                                .fill(palette.sub_surface_bg)
+                                .corner_radius(egui::CornerRadius::same(6))
+                                .stroke(Stroke::new(1.0_f32, palette.card_stroke))
+                                .inner_margin(egui::Margin::symmetric(10, 8))
+                                .show(ui, |ui| {
+                                    ui.horizontal(|ui| {
+                                        ui.label(egui::RichText::new("X").monospace().strong().color(palette.axis_x));
+                                        ui.label(
+                                            egui::RichText::new(format!("{:>+6.1} mm", self.est_pos_x))
+                                                .monospace()
+                                                .strong()
+                                                .size(14.0)
+                                                .color(palette.text_primary),
+                                        );
+                                        ui.separator();
+                                        ui.label(egui::RichText::new("Y").monospace().strong().color(palette.axis_y));
+                                        ui.label(
+                                            egui::RichText::new(format!("{:>+6.1} mm", self.est_pos_y))
+                                                .monospace()
+                                                .strong()
+                                                .size(14.0)
+                                                .color(palette.text_primary),
+                                        );
+                                    });
+                                });
+
+                            ui.add_space(6.0);
+
+                            ui.horizontal(|ui| {
+                                let w = ((ui.available_width() - 6.0) / 2.0).max(60.0);
+                                if ui
+                                    .add_sized([w, 26.0], egui::Button::new(format!("{} Set Origin", icons::CROSSHAIR)))
+                                    .on_hover_text("Zero coordinates at current blade position without moving motors")
+                                    .clicked()
+                                {
+                                    self.set_origin_here();
+                                }
+                                if ui
+                                    .add_sized([w, 26.0], egui::Button::new(format!("{} Go Home", icons::HOUSE)))
+                                    .on_hover_text("Rapid travel carriage and feed back to (0,0)")
+                                    .clicked()
+                                {
+                                    self.go_home();
+                                }
+                            });
+
+                            if self.developer_mode {
+                                ui.add_space(6.0);
+                                ui.horizontal(|ui| {
+                                    ui.label(egui::RichText::new("X:").size(11.0).color(palette.text_secondary));
+                                    ui.add(egui::DragValue::new(&mut self.target_move_x).speed(1.0).max_decimals(1).suffix(" mm"));
+                                    ui.label(egui::RichText::new("Y:").size(11.0).color(palette.text_secondary));
+                                    ui.add(egui::DragValue::new(&mut self.target_move_y).speed(1.0).max_decimals(1).suffix(" mm"));
+                                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                        if ui
+                                            .button("Go")
+                                            .on_hover_text("Rapidly travel tool head to absolute coordinates (blade lifted)")
+                                            .clicked()
+                                        {
+                                            self.move_to_position(self.target_move_x, self.target_move_y);
+                                        }
+                                    });
+                                });
+                            }
+                        });
+
+                        ui.add_space(6.0);
+
+                        // --- 3. Precision Jog D-Pad ---
+                        panel_card(ui, palette, |ui| {
+                            ui.label(
+                                egui::RichText::new("Precision Jog")
+                                    .strong()
+                                    .size(12.0)
+                                    .color(palette.text_primary),
+                            );
+                            ui.add_space(4.0);
+
+                            ui.horizontal(|ui| {
+                                let pill_w = ((ui.available_width() - 16.0) / 5.0).max(34.0);
+                                for &s in &[1.0, 5.0, 10.0, 50.0, 100.0] {
+                                    let active = (self.jog_step_mm - s).abs() < 0.1;
+                                    let btn = egui::Button::new(
+                                        egui::RichText::new(format!("{}mm", s as i32))
+                                            .size(10.5)
+                                            .color(if active { palette.on_accent } else { palette.text_secondary }),
+                                    )
+                                    .fill(if active { palette.accent } else { palette.sub_surface_bg })
+                                    .corner_radius(egui::CornerRadius::same(5));
+                                    if ui.add_sized([pill_w, 22.0], btn).clicked() {
+                                        self.jog_step_mm = s;
+                                    }
+                                }
+                            });
+
+                            ui.add_space(8.0);
+
+                            // Centered 3x3 D-pad grid
+                            let pad_btn_w = ((ui.available_width() - 12.0) / 3.0).clamp(56.0, 78.0);
+                            let pad_h = 30.0;
+                            let pad_total_w = pad_btn_w * 3.0 + 12.0;
+                            let left_pad = ((ui.available_width() - pad_total_w) / 2.0).max(0.0);
+
+                            ui.horizontal(|ui| {
+                                ui.add_space(left_pad);
+                                egui::Grid::new("jog_dpad_grid")
+                                    .num_columns(3)
+                                    .spacing([6.0, 6.0])
+                                    .show(ui, |ui| {
+                                        // Row 1: Feed+
+                                        ui.allocate_exact_size(Vec2::new(pad_btn_w, pad_h), egui::Sense::hover());
+                                        if ui
+                                            .add_sized([pad_btn_w, pad_h], egui::Button::new(format!("{} Feed+", icons::ARROW_UP)))
+                                            .on_hover_text("Feed vinyl forward")
+                                            .clicked()
+                                        {
+                                            self.jog_feed(self.jog_step_mm);
+                                        }
+                                        ui.allocate_exact_size(Vec2::new(pad_btn_w, pad_h), egui::Sense::hover());
+                                        ui.end_row();
+
+                                        // Row 2: Left / Home / Right
+                                        if ui
+                                            .add_sized([pad_btn_w, pad_h], egui::Button::new(format!("{} Left", icons::ARROW_LEFT)))
+                                            .on_hover_text("Move carriage left")
+                                            .clicked()
+                                        {
+                                            self.jog_carriage(self.jog_step_mm);
+                                        }
+                                        if ui
+                                            .add_sized([pad_btn_w, pad_h], egui::Button::new(format!("{} Home", icons::HOUSE)))
+                                            .on_hover_text("Return to Origin (0,0)")
+                                            .clicked()
+                                        {
+                                            self.go_home();
+                                        }
+                                        if ui
+                                            .add_sized([pad_btn_w, pad_h], egui::Button::new(format!("Right {}", icons::ARROW_RIGHT)))
+                                            .on_hover_text("Move carriage right")
+                                            .clicked()
+                                        {
+                                            self.jog_carriage(-self.jog_step_mm);
+                                        }
+                                        ui.end_row();
+
+                                        // Row 3: Retract-
+                                        ui.allocate_exact_size(Vec2::new(pad_btn_w, pad_h), egui::Sense::hover());
+                                        if ui
+                                            .add_sized([pad_btn_w, pad_h], egui::Button::new(format!("{} Retr-", icons::ARROW_DOWN)))
+                                            .on_hover_text("Retract vinyl backward")
+                                            .clicked()
+                                        {
+                                            self.jog_feed(-self.jog_step_mm);
+                                        }
+                                        ui.allocate_exact_size(Vec2::new(pad_btn_w, pad_h), egui::Sense::hover());
+                                        ui.end_row();
+                                    });
+                            });
+                        });
+
+                        ui.add_space(6.0);
+
+                        // --- 4. Media Feed & Blade Tools ---
+                        panel_card(ui, palette, |ui| {
+                            ui.label(
+                                egui::RichText::new("Media Feed & Tool")
+                                    .strong()
+                                    .size(12.0)
+                                    .color(palette.text_primary),
+                            );
+                            ui.add_space(4.0);
+
+                            ui.horizontal(|ui| {
+                                let w = ((ui.available_width() - 6.0) / 2.0).max(40.0);
+                                if ui
+                                    .add_sized([w, 26.0], egui::Button::new("-100 mm Retract"))
+                                    .on_hover_text("Pull vinyl 100 mm back")
+                                    .clicked()
+                                {
+                                    self.feed_out(-100.0);
+                                }
+                                if ui
+                                    .add_sized([w, 26.0], egui::Button::new("+100 mm Feed"))
+                                    .on_hover_text("Advance vinyl 100 mm forward")
+                                    .clicked()
+                                {
+                                    self.feed_out(100.0);
+                                }
+                            });
+
+                            if self.developer_mode {
+                                ui.add_space(5.0);
+                                ui.horizontal(|ui| {
+                                    let w = ((ui.available_width() - 12.0) / 3.0).max(35.0);
+                                    if ui.add_sized([w, 26.0], egui::Button::new("Tap")).on_hover_text("Quickly touch blade down and lift").clicked() {
+                                        self.pen_tap();
+                                    }
+                                    if ui.add_sized([w, 26.0], egui::Button::new("Drop")).on_hover_text("Lower blade/pen").clicked() {
+                                        self.pen_drop();
+                                    }
+                                    if ui.add_sized([w, 26.0], egui::Button::new("Lift")).on_hover_text("Raise blade/pen").clicked() {
+                                        self.pen_lift();
+                                    }
+                                });
+
+                                ui.add_space(4.0);
+                                if ui
+                                    .add_sized([ui.available_width(), 26.0], egui::Button::new(format!("{} Axis Test Pattern", icons::COMPASS)))
+                                    .on_hover_text("Cut test pattern with X/Y directional indicators")
+                                    .clicked()
+                                {
+                                    self.execute_axis_test_pattern();
+                                }
+                                ui.add_space(3.0);
+                                if ui
+                                    .add_sized([ui.available_width(), 26.0], egui::Button::new("Reset Machine (IN;PA;PU;)"))
+                                    .clicked()
+                                {
+                                    self.machine_reset();
+                                }
+                            }
+                        });
+                        ui.add_space(4.0);
+                    });
+            });
     }
 }
 
 impl eframe::App for RedsailGuiApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        // Continuously service Wayland / X11 compositor ping events to prevent ANR popups
-        ctx.request_repaint_after(Duration::from_millis(100));
+        let _ = self.repaint_ctx.set(ctx.clone());
+
+        // Load fonts once, and only update egui Visuals when theme changes.
+        if !self.fonts_loaded {
+            install_fonts(ctx);
+            self.fonts_loaded = true;
+        }
+        if self.applied_theme != Some((self.ui_brightness, self.ui_accent)) {
+            setup_custom_theme(ctx, self.ui_brightness, self.ui_accent);
+            self.applied_theme = Some((self.ui_brightness, self.ui_accent));
+        }
+
+        let palette = ThemePalette::from(self.ui_brightness, self.ui_accent);
+
+        self.handle_shortcuts(ctx);
+
+        // Screen mode: Normal shows all chrome; FullScreenMenu keeps header/status bar; FullScreen/Presentation hide chrome.
+        let show_bars = matches!(self.screen_mode, ScreenMode::Normal | ScreenMode::FullScreenMenu);
+        let show_side_panels = self.screen_mode == ScreenMode::Normal;
 
         // Handle drag-and-drop of multiple SVG files onto the window
         ctx.input(|i| {
@@ -1453,1700 +3977,1002 @@ impl eframe::App for RedsailGuiApp {
                 }
                 SerialResponse::PortError(err) => {
                     self.is_cutting = false;
+                    self.device_connected = false;
                     self.log(format!("[Error] {}", err));
+                    ctx.request_repaint();
+                }
+                SerialResponse::PortConnected => {
+                    self.device_connected = true;
+                    self.log("[Machine] Connected to cutter.".to_string());
+                    ctx.request_repaint();
+                }
+                SerialResponse::PortDisconnected => {
+                    self.device_connected = false;
+                    self.is_cutting = false;
+                    self.log("[Machine] Disconnected from cutter.".to_string());
                     ctx.request_repaint();
                 }
             }
         }
 
+        self.render_confirm_modal(ctx, &palette);
+        self.render_appearance_popover(ctx, &palette);
+
         // Ensure transform cache is computed before UI reads dimensions
         self.ensure_transform_computed();
 
-        // Top Panel: Header & Main Toolbar
-        egui::TopBottomPanel::top("header_panel")
-            .frame(egui::Frame::NONE.fill(Color32::from_rgb(18, 20, 26)).inner_margin(egui::Margin::symmetric(14, 8)))
+        if show_bars {
+            self.render_header(ctx, &palette);
+            self.render_status_bar(ctx, &palette);
+        }
+
+        if show_side_panels && self.show_design_panel {
+            self.render_design_panel(ctx, &palette);
+        }
+
+        if show_side_panels && self.show_machine_panel {
+            self.render_machine_panel(ctx, &palette);
+        }
+
+        self.render_canvas_panel(ctx, &palette);
+    }
+}
+
+impl RedsailGuiApp {
+    fn render_canvas_panel(&mut self, ctx: &egui::Context, palette: &ThemePalette) {
+        let presentation = self.screen_mode == ScreenMode::Presentation;
+        egui::CentralPanel::default()
+            .frame(egui::Frame::NONE.fill(palette.canvas_bg))
             .show(ctx, |ui| {
-                ui.horizontal(|ui| {
-                    // Logo and Title
-                    ui.label(egui::RichText::new("PLOTTER").strong().size(16.0).color(Color32::from_rgb(0, 210, 255)));
-                    ui.label(egui::RichText::new("Controller").size(15.0).color(Color32::from_rgb(180, 190, 210)));
-                    ui.label(egui::RichText::new(concat!("v", env!("CARGO_PKG_VERSION"))).monospace().size(11.0).color(Color32::DARK_GRAY));
-
-                    // Right-aligned header controls
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        // Emergency Stop Button
-                        let halt_btn = egui::Button::new(
-                            egui::RichText::new(format!("{} STOP", icons::STOP))
-                                .color(Color32::WHITE)
-                                .strong()
-                                .size(13.0),
-                        )
-                        .fill(Color32::from_rgb(220, 38, 38));
-                        if ui.add_sized([95.0, 26.0], halt_btn).on_hover_text("Emergency halt: immediately stops machine and lifts blade").clicked() {
-                            self.cancel_cut();
-                        }
-
-                        ui.add_space(10.0);
-                        ui.toggle_value(&mut self.developer_mode, format!("{} Dev", icons::GEAR));
-                        ui.toggle_value(&mut self.show_console_log, format!("{} Console", icons::TERMINAL_WINDOW));
-                        ui.toggle_value(&mut self.show_machine_panel, format!("{} Controls", icons::SLIDERS));
-                    });
-                });
-            });
-
-        // Bottom Status Bar
-        egui::TopBottomPanel::bottom("bottom_status_bar")
-            .frame(egui::Frame::NONE.fill(Color32::from_rgb(18, 20, 26)).inner_margin(egui::Margin::symmetric(14, 6)))
-            .show(ctx, |ui| {
-                if self.show_console_log {
-                    ui.horizontal(|ui| {
-                        ui.label(egui::RichText::new("Terminal / Serial Log").strong().size(11.5));
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if ui.small_button("Clear").clicked() {
-                                self.status_log.clear();
-                            }
-                            if ui.small_button(icons::X).on_hover_text("Close Console").clicked() {
-                                self.show_console_log = false;
-                            }
-                        });
-                    });
-                    egui::ScrollArea::vertical()
-                        .max_height(100.0)
-                        .stick_to_bottom(true)
-                        .show(ui, |ui| {
-                            for line in &self.status_log {
-                                ui.label(egui::RichText::new(line).monospace().size(11.0).color(Color32::from_rgb(180, 195, 220)));
-                            }
-                        });
-                    ui.separator();
+                if !presentation {
+                    self.render_canvas_toolbar(ui, palette);
                 }
 
-                ui.horizontal(|ui| {
-                    let last_log = self.status_log.last().map(|s| s.as_str()).unwrap_or("Ready.");
-                    ui.label(egui::RichText::new("Status:").size(11.5).strong().color(Color32::GRAY));
-                    ui.label(egui::RichText::new(last_log).size(11.5).color(Color32::from_rgb(220, 225, 235)));
+                let (response, painter) =
+                    ui.allocate_painter(ui.available_size(), egui::Sense::click_and_drag());
+                let canvas_rect = response.rect;
 
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        ui.label(egui::RichText::new(format!("{} baud | {}", self.baud, self.flow_mode)).size(11.0).color(Color32::DARK_GRAY));
-                        ui.separator();
-                        let cut_dist = {
-                            self.ensure_transform_computed();
-                            RedsailGuiApp::total_cut_length_mm(self.machine_cache.as_ref().unwrap())
+                // Pan with primary drag, middle/right drag, or double-click to fit view
+                if response.double_clicked() {
+                    self.pending_fit_view = true;
+                }
+                if response.dragged_by(egui::PointerButton::Primary)
+                    || response.dragged_by(egui::PointerButton::Secondary)
+                    || response.dragged_by(egui::PointerButton::Middle)
+                {
+                    self.canvas_pan += response.drag_delta();
+                }
+
+                // Zoom with scroll wheel
+                let scroll = ctx.input(|i| i.raw_scroll_delta.y);
+                if canvas_rect.contains(ctx.input(|i| i.pointer.hover_pos().unwrap_or_default())) && scroll.abs() > 0.1 {
+                    let zoom_factor = if scroll > 0.0 { 1.08 } else { 0.92 };
+                    self.canvas_zoom = (self.canvas_zoom * zoom_factor).clamp(0.2, 8.0);
+                }
+
+                painter.rect_filled(canvas_rect, 0.0, palette.canvas_bg);
+
+                let base_origin = match self.canvas_origin_corner {
+                    CanvasOriginCorner::BottomLeft => canvas_rect.left_bottom() + Vec2::new(52.0, -52.0),
+                    CanvasOriginCorner::BottomRight => canvas_rect.right_bottom() - Vec2::new(52.0, 52.0),
+                    CanvasOriginCorner::TopLeft => canvas_rect.left_top() + Vec2::new(52.0, 52.0),
+                };
+                let origin = base_origin + self.canvas_pan;
+
+                self.ensure_transform_computed();
+                let output = if self.preview_machine_axes {
+                    self.machine_cache.as_ref().unwrap().clone()
+                } else {
+                    self.canvas_cache.as_ref().unwrap().clone()
+                };
+                let has_paths = !output.active_paths.is_empty() || !output.inactive_paths.is_empty();
+
+                let (out_min_x, out_min_y, out_max_x, out_max_y) = {
+                    let mut min_x = f64::MAX;
+                    let mut min_y = f64::MAX;
+                    let mut max_x = f64::MIN;
+                    let mut max_y = f64::MIN;
+                    for path in &output.active_paths {
+                        for pt in path {
+                            if pt.x < min_x { min_x = pt.x; }
+                            if pt.x > max_x { max_x = pt.x; }
+                            if pt.y < min_y { min_y = pt.y; }
+                            if pt.y > max_y { max_y = pt.y; }
+                        }
+                    }
+                    if let Some(wbox) = &output.weeding_box {
+                        for pt in wbox {
+                            if pt.x < min_x { min_x = pt.x; }
+                            if pt.x > max_x { max_x = pt.x; }
+                            if pt.y < min_y { min_y = pt.y; }
+                            if pt.y > max_y { max_y = pt.y; }
+                        }
+                    }
+                    if min_x <= max_x && min_y <= max_y {
+                        (min_x, min_y, max_x, max_y)
+                    } else {
+                        (0.0, 0.0, 0.0, 0.0)
+                    }
+                };
+
+                let max_w = ((out_max_x - out_min_x).max(0.0) + (self.weeding_margin * 2.0)).max(10.0);
+                let max_h = ((out_max_y - out_min_y).max(0.0) + (self.weeding_margin * 2.0)).max(10.0);
+                let max_dim = (max_w.max(max_h)) as f32;
+                let avail_w = (canvas_rect.width() - 120.0).max(50.0);
+                let avail_h = (canvas_rect.height() - 120.0).max(50.0);
+                let auto_fit_zoom = (avail_w / max_dim).min(avail_h / max_dim).clamp(0.2, 10.0);
+
+                if self.pending_fit_view && has_paths {
+                    self.canvas_zoom = (auto_fit_zoom * 0.92).clamp(0.2, 8.0);
+                    self.canvas_pan = Vec2::ZERO;
+                    self.pending_fit_view = false;
+                }
+
+                let effective_zoom = auto_fit_zoom * self.canvas_zoom;
+                let origin_corner = self.canvas_origin_corner;
+
+                let out_min_xf = out_min_x as f32;
+                let out_max_xf = out_max_x as f32;
+                let out_min_yf = out_min_y as f32;
+                let out_max_yf = out_max_y as f32;
+                let preview_machine = self.preview_machine_axes;
+                let machine_swap_xy = self.machine_swap_xy;
+
+                let to_screen = |pt: kurbo::Point| -> Pos2 {
+                    let px = pt.x as f32;
+                    let py = pt.y as f32;
+                    let (ux, uy) = if preview_machine {
+                        // Raw machine coordinates (hpgl_x, hpgl_y); map to screen (Carriage_H, Feed_V)
+                        if machine_swap_xy { (py, px) } else { (px, py) }
+                    } else {
+                        // Design view (SVG X=Left->Right, Y=Top->Bottom); keep SVG upright on screen
+                        let vx = match origin_corner {
+                            CanvasOriginCorner::BottomRight => out_min_xf + out_max_xf - px,
+                            CanvasOriginCorner::BottomLeft | CanvasOriginCorner::TopLeft => px,
                         };
-                        ui.label(egui::RichText::new(format!("Total Cut Distance: {:.1} mm", cut_dist)).size(11.0).color(Color32::from_rgb(0, 180, 240)));
-                    });
-                });
+                        let vy = match origin_corner {
+                            CanvasOriginCorner::BottomRight | CanvasOriginCorner::BottomLeft => {
+                                out_min_yf + out_max_yf - py
+                            }
+                            CanvasOriginCorner::TopLeft => py,
+                        };
+                        (vx, vy)
+                    };
+                    match origin_corner {
+                        CanvasOriginCorner::BottomRight => {
+                            Pos2::new(origin.x - (ux * effective_zoom), origin.y - (uy * effective_zoom))
+                        }
+                        CanvasOriginCorner::BottomLeft => {
+                            Pos2::new(origin.x + (ux * effective_zoom), origin.y - (uy * effective_zoom))
+                        }
+                        CanvasOriginCorner::TopLeft => {
+                            Pos2::new(origin.x + (ux * effective_zoom), origin.y + (uy * effective_zoom))
+                        }
+                    }
+                };
+
+                if self.show_grid && !presentation {
+                    self.render_canvas_grid(&painter, canvas_rect, origin, effective_zoom, palette);
+                }
+
+                self.render_canvas_origin_guides(&painter, origin, effective_zoom, palette);
+
+                let inactive_stroke = Stroke::new(1.0_f32, palette.path_inactive);
+                let active_stroke = Stroke::new(1.9_f32, palette.path_active);
+                let box_stroke = Stroke::new(1.8_f32, palette.weeding_box);
+
+                if has_paths {
+                    for path in &output.inactive_paths {
+                        for pair in path.windows(2) {
+                            let p0 = to_screen(pair[0]);
+                            let p1 = to_screen(pair[1]);
+                            if canvas_rect.contains(p0) || canvas_rect.contains(p1) {
+                                painter.line_segment([p0, p1], inactive_stroke);
+                            }
+                        }
+                    }
+
+                    for path in &output.active_paths {
+                        for pair in path.windows(2) {
+                            let p0 = to_screen(pair[0]);
+                            let p1 = to_screen(pair[1]);
+                            if canvas_rect.contains(p0) || canvas_rect.contains(p1) {
+                                painter.line_segment([p0, p1], active_stroke);
+                            }
+                        }
+                    }
+
+                    if let Some(wbox) = &output.weeding_box {
+                        for pair in wbox.windows(2) {
+                            painter.line_segment([to_screen(pair[0]), to_screen(pair[1])], box_stroke);
+                        }
+                        let p_wbox_label = to_screen(wbox[0]);
+                        let (wbox_offset, wbox_align) = match origin_corner {
+                            CanvasOriginCorner::BottomLeft | CanvasOriginCorner::BottomRight => {
+                                (Vec2::new(4.0, -4.0), egui::Align2::LEFT_BOTTOM)
+                            }
+                            CanvasOriginCorner::TopLeft => (Vec2::new(4.0, 4.0), egui::Align2::LEFT_TOP),
+                        };
+                        painter.text(
+                            p_wbox_label + wbox_offset,
+                            wbox_align,
+                            "Weeding Border",
+                            egui::FontId::monospace(10.0),
+                            palette.weeding_box,
+                        );
+                    }
+                } else {
+                    painter.text(
+                        canvas_rect.center() + Vec2::new(0.0, -26.0),
+                        egui::Align2::CENTER_CENTER,
+                        icons::FILE_SVG,
+                        egui::FontId::proportional(34.0),
+                        palette.text_muted,
+                    );
+                    painter.text(
+                        canvas_rect.center() + Vec2::new(0.0, 6.0),
+                        egui::Align2::CENTER_CENTER,
+                        "No SVG files loaded",
+                        egui::FontId::proportional(17.0),
+                        palette.text_secondary,
+                    );
+                    painter.text(
+                        canvas_rect.center() + Vec2::new(0.0, 28.0),
+                        egui::Align2::CENTER_CENTER,
+                        "Drop SVG files here or press Ctrl+O to open",
+                        egui::FontId::proportional(12.5),
+                        palette.text_muted,
+                    );
+                }
+
+                if self.show_rulers && !presentation {
+                    self.render_canvas_rulers(ctx, &painter, canvas_rect, origin, effective_zoom, palette);
+                }
+
+                if !presentation {
+                    self.render_canvas_huds(
+                        &painter,
+                        canvas_rect,
+                        has_paths,
+                        output.weeding_box.is_some(),
+                        palette,
+                    );
+                }
+
+                // Drag-and-drop hover highlight
+                let is_hovering_files = ctx.input(|i| !i.raw.hovered_files.is_empty());
+                if is_hovering_files {
+                    let drop_rect = canvas_rect.shrink(12.0);
+                    painter.rect_filled(
+                        drop_rect,
+                        egui::CornerRadius::same(10),
+                        Color32::from_rgba_unmultiplied(palette.accent.r(), palette.accent.g(), palette.accent.b(), 36),
+                    );
+                    painter.rect_stroke(
+                        drop_rect,
+                        egui::CornerRadius::same(10),
+                        Stroke::new(2.0_f32, palette.accent),
+                        egui::StrokeKind::Inside,
+                    );
+                    painter.text(
+                        drop_rect.center(),
+                        egui::Align2::CENTER_CENTER,
+                        format!("{} Drop SVG file(s) to load", icons::FOLDER_OPEN),
+                        egui::FontId::proportional(16.0),
+                        palette.text_primary,
+                    );
+                }
+
+                // Floating exit pill when full-screen or presentation mode hides chrome
+                if matches!(self.screen_mode, ScreenMode::FullScreen | ScreenMode::Presentation) {
+                    egui::Area::new(egui::Id::new("exit_fullscreen_pill"))
+                        .anchor(egui::Align2::RIGHT_TOP, Vec2::new(-16.0, 14.0))
+                        .order(egui::Order::Foreground)
+                        .show(ctx, |ui| {
+                            let exit_btn = egui::Button::new(
+                                egui::RichText::new(format!("{} Exit {} (Esc)", icons::ARROWS_IN, self.screen_mode.label()))
+                                    .size(11.5)
+                                    .strong()
+                                    .color(palette.text_primary),
+                            )
+                            .fill(palette.hud_bg)
+                            .stroke(Stroke::new(1.0_f32, palette.hud_border))
+                            .corner_radius(egui::CornerRadius::same(8));
+                            if ui.add(exit_btn).clicked() {
+                                self.screen_mode = ScreenMode::Normal;
+                            }
+                        });
+                }
             });
+    }
 
-        // Left Panel: Design & Cut Studio
-        egui::SidePanel::left("control_panel")
-            .min_width(360.0)
-            .max_width(420.0)
-            .show(ctx, |ui| {
-                ui.add_space(6.0);
-
-                // --- 1. Design Files & Hierarchy ---
-                ui.group(|ui| {
-                    ui.horizontal(|ui| {
-                        ui.label(egui::RichText::new(format!("{} Artwork & Layers", icons::FOLDER_OPEN)).strong().size(12.5));
-                        let tot_files = self.loaded_docs.len();
-                        let sel_p = self.selected_paths_count();
-                        let tot_p = self.total_paths_count();
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            ui.label(egui::RichText::new(format!("{} files | {}/{} paths", tot_files, sel_p, tot_p)).size(11.0).color(Color32::from_rgb(0, 210, 255)));
-                        });
-                    });
-
-                    ui.add_space(4.0);
-
-                    ui.horizontal(|ui| {
-                        if ui
-                            .button(format!("{} Browse / Add Files...", icons::FOLDER_OPEN))
-                            .on_hover_text("Open native file dialog to select one or multiple SVG files")
-                            .clicked()
-                        {
-                            self.open_multi_file_dialog();
-                        }
-                        if !self.loaded_docs.is_empty()
-                            && ui
-                                .button("Clear All")
-                                .on_hover_text("Remove all loaded SVG files")
-                                .clicked()
-                        {
-                            self.clear_all_documents();
-                        }
-                    });
-
-                    ui.horizontal(|ui| {
-                        ui.text_edit_singleline(&mut self.svg_path_input);
-                        if ui.button("+ Add").clicked() {
-                            self.load_svg();
-                        }
-                    });
-
-                    ui.horizontal(|ui| {
-                        if self.developer_mode {
-                            ui.label(egui::RichText::new("Presets:").size(11.0).color(Color32::GRAY));
-                            if ui.small_button("+ Test Cut").on_hover_text("Add embedded calibration pattern").clicked() {
-                                self.add_svg_content(EMBEDDED_TEST_CUT_SVG, "test_cut.svg", None);
-                            }
-                            if ui.small_button("+ Axis Test").on_hover_text("Add embedded axis alignment pattern").clicked() {
-                                self.add_svg_content(EMBEDDED_AXIS_TEST_SVG, "axis_test.svg", None);
-                            }
-                        } else {
-                            ui.label(egui::RichText::new("Select:").size(11.0).color(Color32::GRAY));
-                        }
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if ui.small_button("Invert").on_hover_text("Invert selection").clicked() {
-                                self.invert_selection();
-                            }
-                            if ui.small_button("None").on_hover_text("Deselect all").clicked() {
-                                self.select_all(false);
-                            }
-                            if ui.small_button("All").on_hover_text("Select all").clicked() {
-                                self.select_all(true);
-                            }
-                        });
-                    });
-
-                    ui.add_space(4.0);
-
-                    // Scrollable File / Layer / Group / Path Tree
-                    egui::ScrollArea::vertical()
-                        .max_height(190.0)
-                        .show(ui, |ui| {
-                            if self.loaded_docs.is_empty() {
-                                ui.colored_label(
-                                    Color32::DARK_GRAY,
-                                    "No SVG files loaded. Click 'Browse / Add Files...' or drop SVGs here.",
-                                );
-                            } else {
-                                let mut remove_idx = None;
-                                let mut tree_dirty = false;
-                                for (idx, doc) in self.loaded_docs.iter_mut().enumerate() {
-                                    let d_total = doc.total_paths();
-                                    let d_sel = doc.selected_paths();
-                                    let is_all = d_sel == d_total && d_total > 0;
-                                    let is_none = d_sel == 0;
-
-                                    ui.horizontal(|ui| {
-                                        let arrow = if doc.expanded { icons::CARET_DOWN } else { icons::CARET_RIGHT };
-                                        if ui.small_button(arrow).clicked() {
-                                            doc.expanded = !doc.expanded;
-                                        }
-
-                                        let mut checked = is_all;
-                                        if dot_checkbox(ui, &mut checked, "").clicked() {
-                                            if is_all {
-                                                doc.set_selected_recursive(false);
-                                            } else {
-                                                doc.set_selected_recursive(true);
-                                            }
-                                            self.transform_dirty = true;
-                                        }
-
-                                        let doc_color = if is_all {
-                                            Color32::from_rgb(0, 220, 255)
-                                        } else if is_none {
-                                            Color32::DARK_GRAY
-                                        } else {
-                                            Color32::from_rgb(255, 200, 50)
-                                        };
-
-                                        ui.label(
-                                            egui::RichText::new(format!(
-                                                "{} {} ({}/{})",
-                                                icons::FILE_SVG, doc.filename, d_sel, d_total
-                                            ))
-                                            .strong()
-                                            .size(11.5)
-                                            .color(doc_color),
-                                        );
-
-                                        ui.with_layout(
-                                            egui::Layout::right_to_left(egui::Align::Center),
-                                            |ui| {
-                                                if ui
-                                                    .small_button(icons::TRASH)
-                                                    .on_hover_text("Remove this file")
-                                                    .clicked()
-                                                {
-                                                    remove_idx = Some(idx);
-                                                }
-                                            },
-                                        );
-                                    });
-
-                                    if doc.expanded {
-                                        for sub_grp in &mut doc.root_group.groups {
-                                            render_group_item(ui, sub_grp, 1, &mut tree_dirty);
-                                        }
-                                        for path in &mut doc.root_group.paths {
-                                            render_path_item(ui, path, 1, &mut tree_dirty);
-                                        }
-                                    }
-                                }
-
-                                if tree_dirty {
-                                    self.transform_dirty = true;
-                                }
-
-                                if let Some(i) = remove_idx {
-                                    self.loaded_docs.remove(i);
-                                    self.update_dimensions_from_docs();
-                                    self.log("Removed file from project.".to_string());
-                                }
-                            }
-                        });
-                });
-
-                ui.add_space(6.0);
-
-                // --- 2. Sizing & Position ---
-                ui.group(|ui| {
-                    ui.horizontal(|ui| {
-                        ui.label(egui::RichText::new(format!("{} Size & Position", icons::RULER)).strong().size(12.0));
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if ui.small_button("200%").clicked() && self.orig_width_mm > 0.0 {
-                                self.scale = 2.0;
-                                self.custom_width_mm = (self.orig_width_mm * 2.0 * 10.0).round() / 10.0;
-                                self.custom_height_mm = (self.orig_height_mm * 2.0 * 10.0).round() / 10.0;
-                                self.transform_dirty = true;
-                            }
-                            if ui.small_button("100%").clicked() && self.orig_width_mm > 0.0 {
-                                self.scale = 1.0;
-                                self.custom_width_mm = self.orig_width_mm;
-                                self.custom_height_mm = self.orig_height_mm;
-                                self.transform_dirty = true;
-                            }
-                            if ui.small_button("50%").clicked() && self.orig_width_mm > 0.0 {
-                                self.scale = 0.5;
-                                self.custom_width_mm = (self.orig_width_mm * 0.5 * 10.0).round() / 10.0;
-                                self.custom_height_mm = (self.orig_height_mm * 0.5 * 10.0).round() / 10.0;
-                                self.transform_dirty = true;
-                            }
-                        });
-                    });
-
-                    // Width / Height row with aspect ratio badge
-                    ui.horizontal(|ui| {
-                        ui.label(egui::RichText::new("Width:").strong()).on_hover_text("Artwork width in millimetres");
-                        let w_resp = ui.add(
-                            egui::DragValue::new(&mut self.custom_width_mm)
-                                .speed(0.5)
-                                .range(1.0..=2000.0)
-                                .max_decimals(1)
-                                .suffix(" mm"),
-                        );
-                        if w_resp.changed() {
-                            self.transform_dirty = true;
-                            if self.lock_aspect_ratio && self.orig_width_mm > 0.0 {
-                                let ratio = self.custom_width_mm / self.orig_width_mm;
-                                self.custom_height_mm = (self.orig_height_mm * ratio * 10.0).round() / 10.0;
-                                self.scale = ratio;
-                            }
-                        }
-
-                        ui.add_space(12.0);
-
-                        ui.label(egui::RichText::new("Height:").strong()).on_hover_text("Artwork height in millimetres");
-                        let h_resp = ui.add(
-                            egui::DragValue::new(&mut self.custom_height_mm)
-                                .speed(0.5)
-                                .range(1.0..=2000.0)
-                                .max_decimals(1)
-                                .suffix(" mm"),
-                        );
-                        if h_resp.changed() {
-                            self.transform_dirty = true;
-                            if self.lock_aspect_ratio && self.orig_height_mm > 0.0 {
-                                let ratio = self.custom_height_mm / self.orig_height_mm;
-                                self.custom_width_mm = (self.orig_width_mm * ratio * 10.0).round() / 10.0;
-                                self.scale = ratio;
-                            }
-                        }
-
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            let lock_icon = if self.lock_aspect_ratio {
-                                format!("{} Locked", icons::LOCK)
-                            } else {
-                                format!("{} Free", icons::LOCK_OPEN)
-                            };
-                            let lock_changed = dot_checkbox(ui, &mut self.lock_aspect_ratio, &lock_icon).changed();
-                            if lock_changed {
-                                self.transform_dirty = true;
-                            }
-                        });
-                    });
-
-                    // Position row
-                    ui.add_space(4.0);
-                    ui.horizontal(|ui| {
-                        ui.label(egui::RichText::new("Pos X:").strong()).on_hover_text("Horizontal offset from origin");
-                        let px_resp = ui.add(
-                            egui::DragValue::new(&mut self.pos_x_mm)
-                                .speed(0.5)
-                                .range(0.0..=2000.0)
-                                .max_decimals(1)
-                                .suffix(" mm"),
-                        );
-
-                        ui.add_space(12.0);
-
-                        ui.label(egui::RichText::new("Pos Y:").strong()).on_hover_text("Vertical offset from origin");
-                        let py_resp = ui.add(
-                            egui::DragValue::new(&mut self.pos_y_mm)
-                                .speed(0.5)
-                                .range(0.0..=5000.0)
-                                .max_decimals(1)
-                                .suffix(" mm"),
-                        );
-
-                        if px_resp.changed() || py_resp.changed() {
-                            self.transform_dirty = true;
-                        }
-
-                        if (self.pos_x_mm != 0.0 || self.pos_y_mm != 0.0)
-                            && ui.small_button("Reset 0,0").on_hover_text("Reset position offsets to 0,0").clicked()
-                        {
-                            self.pos_x_mm = 0.0;
-                            self.pos_y_mm = 0.0;
-                            self.transform_dirty = true;
-                        }
-                    });
-
-                    ui.horizontal(|ui| {
-                        dot_checkbox(ui, &mut self.pos_active_only, "Active Cut Only")
-                            .on_hover_text("When checked, position offsets and zero alignment apply strictly to the selected/active cut paths");
-                        if self.pos_active_only {
-                            ui.label(
-                                egui::RichText::new("(active layer only)")
-                                    .size(10.0)
-                                    .color(Color32::from_rgb(0, 210, 255)),
-                            );
-                        } else {
-                            ui.label(
-                                egui::RichText::new("(all artwork)")
-                                    .size(10.0)
-                                    .color(Color32::from_rgb(140, 150, 170)),
-                            );
-                        }
-                    });
-
-                    ui.horizontal(|ui| {
-                        let lock_icon = if self.lock_aspect_ratio {
-                            format!("{} Aspect Ratio: Locked", icons::LOCK)
-                        } else {
-                            format!("{} Aspect Ratio: Free", icons::LOCK_OPEN)
-                        };
-                        dot_checkbox(ui, &mut self.lock_aspect_ratio, &lock_icon);
-                        ui.separator();
-
-                        // Axis controls — Canvas (display) vs Machine (cutting)
-                        ui.collapsing("Axis Controls", |ui| {
-                            ui.horizontal_wrapped(|ui| {
-                                ui.label("Canvas:");
-                                let cf_x = dot_checkbox(ui, &mut self.canvas_flip_x, "Flip X").changed();
-                                let cf_y = dot_checkbox(ui, &mut self.canvas_flip_y, "Flip Y").changed();
-                                let cf_s = dot_checkbox(ui, &mut self.canvas_swap_xy, "Swap X/Y").changed();
-                                if cf_x || cf_y || cf_s { self.transform_dirty = true; }
-                            });
-                            ui.horizontal_wrapped(|ui| {
-                                ui.label("Machine:");
-                                let mf_x = dot_checkbox(ui, &mut self.machine_flip_x, "Flip X").changed();
-                                let mf_y = dot_checkbox(ui, &mut self.machine_flip_y, "Flip Y").changed();
-                                let mf_s = dot_checkbox(ui, &mut self.machine_swap_xy, "Swap X/Y").changed();
-                                if mf_x || mf_y || mf_s { self.transform_dirty = true; }
-                            });
-                        });
-                    });
-
-                    // Weeding Border inside Dimensions
-                    ui.separator();
-                    ui.horizontal(|ui| {
-                        let weeding_changed = dot_checkbox(ui, &mut self.add_weeding_box, "Weeding Border").changed();
-                        if self.add_weeding_box {
-                            let margin_changed = ui.add(
-                                egui::Slider::new(&mut self.weeding_margin, 1.0..=25.0)
-                                    .step_by(0.5)
-                                    .suffix(" mm"),
-                            ).changed();
-                            if weeding_changed || margin_changed {
-                                self.transform_dirty = true;
-                            }
-                        } else if weeding_changed {
-                            self.transform_dirty = true;
-                        }
-                    });
+    fn render_canvas_toolbar(&mut self, ui: &mut egui::Ui, palette: &ThemePalette) {
+        egui::Frame::NONE
+            .fill(palette.toolbar_bg)
+            .stroke(Stroke::new(1.0_f32, palette.divider))
+            .inner_margin(egui::Margin::symmetric(12, 5))
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.toggle_value(&mut self.show_rulers, format!("{} Rulers", icons::RULER))
+                        .on_hover_text("Toggle metric CAD edge rulers");
+                    ui.toggle_value(&mut self.show_grid, format!("{} Grid", icons::GRID_FOUR))
+                        .on_hover_text("Toggle 10mm / 50mm CAD grid");
 
                     if self.developer_mode {
                         ui.separator();
-                        ui.label(egui::RichText::new("Axes Alignment (canvas):").size(11.0).color(Color32::GRAY));
-                        ui.horizontal(|ui| {
-                            let nz_changed = dot_checkbox(ui, &mut self.normalize_origin, "Auto-Zero").changed();
-                            let cf_x = dot_checkbox(ui, &mut self.canvas_flip_x, "Flip X").changed();
-                            let cf_y = dot_checkbox(ui, &mut self.canvas_flip_y, "Flip Y").changed();
-                            if nz_changed || cf_x || cf_y {
-                                self.transform_dirty = true;
-                            }
-                        });
-                    }
-                });
+                        egui::ComboBox::from_id_salt("canvas_origin_selector")
+                            .selected_text(self.canvas_origin_corner.short_name())
+                            .show_ui(ui, |ui| {
+                                ui.selectable_value(
+                                    &mut self.canvas_origin_corner,
+                                    CanvasOriginCorner::BottomRight,
+                                    "Bottom-Right (Machine Standard)",
+                                );
+                                ui.selectable_value(
+                                    &mut self.canvas_origin_corner,
+                                    CanvasOriginCorner::BottomLeft,
+                                    "Bottom-Left (CAD Standard)",
+                                );
+                                ui.selectable_value(
+                                    &mut self.canvas_origin_corner,
+                                    CanvasOriginCorner::TopLeft,
+                                    "Top-Left (Screen Standard)",
+                                );
+                            })
+                            .response
+                            .on_hover_text(self.canvas_origin_corner.name());
 
-                ui.add_space(6.0);
-
-                // --- 3. Cutter Settings & Material ---
-                ui.group(|ui| {
-                    ui.label(egui::RichText::new(format!("{} Material & Cut Settings", icons::SLIDERS)).strong().size(12.0));
-
-                    egui::ComboBox::from_id_salt("material_preset_combo")
-                        .selected_text(self.selected_preset.name())
-                        .show_ui(ui, |ui| {
-                            for preset in MaterialPreset::all() {
-                                if ui.selectable_value(&mut self.selected_preset, *preset, preset.name()).clicked() {
-                                    let (sp, fo, off) = preset.settings();
-                                    if *preset != MaterialPreset::Custom {
-                                        self.speed = sp;
-                                        self.force = fo;
-                                        self.blade_offset = off;
-                                        self.transform_dirty = true;
-                                        self.log(format!("Applied preset: {} (Speed: {} cm/s, Force: {} g, Offset: {:.2} mm)", preset.name(), sp, fo, off));
-                                    }
-                                }
-                            }
-                        });
-
-                    ui.add_space(4.0);
-
-                    if ui.add(egui::Slider::new(&mut self.speed, 1..=60).text("Speed (cm/s)")).changed() {
-                        self.selected_preset = MaterialPreset::Custom;
-                    }
-                    if ui.add(egui::Slider::new(&mut self.force, 10..=400).text("Force (g)")).changed() {
-                        self.selected_preset = MaterialPreset::Custom;
-                    }
-                    if self.developer_mode
-                        && ui.add(
-                            egui::Slider::new(&mut self.blade_offset, 0.0..=1.0)
-                                .step_by(0.05)
-                                .text("Blade Offset (mm)"),
-                        ).changed()
-                    {
-                        self.selected_preset = MaterialPreset::Custom;
-                        self.transform_dirty = true;
+                        ui.toggle_value(&mut self.preview_machine_axes, format!("{} Machine View", icons::EYE))
+                            .on_hover_text("Preview exact Machine HP-GL orientation (Flip X / Flip Y / Swap) on the canvas");
                     }
 
-                    if self.developer_mode
-                        && ui.add(
-                            egui::Slider::new(&mut self.flatten_tolerance, 0.02..=1.0)
-                                .step_by(0.01)
-                                .text("Flatten Tolerance (mm)"),
-                        ).changed()
-                    {
-                        self.selected_preset = MaterialPreset::Custom;
-                        self.transform_dirty = true;
-                        self.log(format!("Flatten tolerance changed to {:.2} mm — re-load SVGs to apply.", self.flatten_tolerance));
-                    }
-
-                    if self.developer_mode
-                        && ui.add(
-                            egui::Slider::new(&mut self.max_cut_width, 50.0..=2000.0)
-                                .step_by(10.0)
-                                .text("Max Cut Width (mm)"),
-                        ).changed()
-                    {
-                        self.selected_preset = MaterialPreset::Custom;
-                        self.transform_dirty = true;
-                    }
-
-                    if self.developer_mode
-                        && ui.add(
-                            egui::Slider::new(&mut self.min_feature, 0.0..=5.0)
-                                .step_by(0.05)
-                                .text("Min Feature Size (mm)"),
-                        ).changed()
-                    {
-                        self.selected_preset = MaterialPreset::Custom;
-                        self.transform_dirty = true;
-                    }
-                });
-
-                ui.add_space(8.0);
-
-                // --- 4. Cut Execution Action Bar ---
-                ui.group(|ui| {
-                    ui.label(egui::RichText::new(format!("{} Job Execution", icons::PLAY)).strong().size(12.0));
-
-                    let cut_btn = egui::Button::new(
-                        egui::RichText::new(if self.is_cutting {
-                            "CUTTING IN PROGRESS...".to_string()
-                        } else {
-                            format!("{} CUT NOW", icons::PLAY)
-                        })
-                        .color(Color32::WHITE)
-                        .strong()
-                        .size(14.0),
-                    )
-                    .fill(if self.is_cutting {
-                        Color32::from_rgb(180, 120, 0)
-                    } else {
-                        Color32::from_rgb(22, 163, 74)
-                    });
-
-                    if ui.add_sized([ui.available_width(), 38.0], cut_btn).clicked() {
-                        self.execute_cut(false);
-                    }
-
-                    ui.add_space(4.0);
-
-                    ui.horizontal(|ui| {
-                        let count = if self.developer_mode { 3.0 } else { 2.0 };
-                        let spacing = (count - 1.0) * 6.0;
-                        let btn_w = ((ui.available_width() - spacing) / count).max(40.0);
-
-                        if ui.add_sized([btn_w, 28.0], egui::Button::new(format!("{} Dry Run", icons::EYE)))
-                            .on_hover_text("Simulate cut trajectory without sending to hardware")
+                    // Right-aligned zoom controls (always fits cleanly)
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui
+                            .small_button(format!("{} Fit", icons::ARROWS_OUT))
+                            .on_hover_text("Fit artwork to canvas (F or double-click canvas)")
                             .clicked()
                         {
-                            self.execute_cut(true);
+                            self.pending_fit_view = true;
                         }
-
-                        if ui.add_sized([btn_w, 28.0], egui::Button::new(format!("{} Test Box", icons::SQUARE)))
-                            .on_hover_text("Trace outer rectangle (min_x, min_y to max_x, max_y) with blade lifted (PU) to visually verify roll width, length, and pinch rollers without cutting")
+                        if ui
+                            .small_button("1:1")
+                            .on_hover_text("Reset zoom to 100% and center")
                             .clicked()
                         {
-                            self.execute_test_box();
+                            self.canvas_zoom = 1.0;
+                            self.canvas_pan = Vec2::ZERO;
                         }
-
-                        if self.developer_mode
-                            && ui.add_sized([btn_w, 28.0], egui::Button::new(format!("{} Test Cut", icons::SCISSORS)))
-                                .on_hover_text("Cut small calibration pattern (square & circle)")
-                                .clicked()
+                        if ui
+                            .small_button(icons::MAGNIFYING_GLASS_PLUS)
+                            .on_hover_text("Zoom In")
+                            .clicked()
                         {
-                            self.execute_test_pattern();
+                            self.canvas_zoom = (self.canvas_zoom * 1.15).min(8.0);
+                        }
+                        ui.label(
+                            egui::RichText::new(format!("{:.0}%", self.canvas_zoom * 100.0))
+                                .size(11.0)
+                                .monospace()
+                                .color(palette.text_secondary),
+                        );
+                        if ui
+                            .small_button(icons::MAGNIFYING_GLASS_MINUS)
+                            .on_hover_text("Zoom Out")
+                            .clicked()
+                        {
+                            self.canvas_zoom = (self.canvas_zoom * 0.85).max(0.2);
                         }
                     });
-
-                    if self.is_cutting {
-                        ui.add_space(6.0);
-                        let sent = self.cut_progress_bytes;
-                        let total = self.cut_total_bytes.max(1);
-                        let progress = (sent as f32 / total as f32).clamp(0.0, 1.0);
-                        ui.add(egui::ProgressBar::new(progress).text(format!("Sending: {:.0}% ({}/{} B)", progress * 100.0, sent, total)));
-                        ui.add_space(4.0);
-                        let cancel_btn = egui::Button::new(format!("{} Cancel Cut", icons::X)).fill(Color32::from_rgb(220, 38, 38));
-                        if ui.add_sized([ui.available_width(), 28.0], cancel_btn).clicked() {
-                            self.cancel_cut();
-                        }
-                    }
                 });
             });
+    }
 
-        // Right Panel: Machine Workstation
-        if self.show_machine_panel {
-            egui::SidePanel::right("machine_control_panel")
-                .min_width(280.0)
-                .max_width(320.0)
-                .show(ctx, |ui| {
-                    ui.add_space(6.0);
-                    ui.label(egui::RichText::new("Machine Workstation").heading().size(15.0));
-                    ui.add_space(4.0);
+    fn render_canvas_grid(
+        &self,
+        painter: &egui::Painter,
+        canvas_rect: egui::Rect,
+        origin: Pos2,
+        effective_zoom: f32,
+        palette: &ThemePalette,
+    ) {
+        if effective_zoom <= 0.3 {
+            return;
+        }
+        let minor_step = if effective_zoom > 1.8 { 10.0 } else { 50.0 };
+        let grid_w = ((self.custom_width_mm + self.pos_x_mm).max(120.0) * 1.4) as f32;
+        let grid_h = ((self.custom_height_mm + self.pos_y_mm).max(120.0) * 1.4) as f32;
 
-                    // --- 1. Serial Connection ---
-                    ui.group(|ui| {
-                        ui.horizontal(|ui| {
-                            ui.label(egui::RichText::new("Serial Connection").strong().size(12.0));
-                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                if ui.small_button(icons::ARROW_CLOCKWISE).on_hover_text("Refresh Serial Devices").clicked() {
-                                    self.refresh_ports();
-                                }
-                            });
-                        });
+        let minor_stroke = Stroke::new(0.5_f32, palette.grid_minor);
+        let major_stroke = Stroke::new(0.9_f32, palette.grid_major);
 
-                        ui.add_space(2.0);
-
-                        // Connection Status Pill
-                        let has_cutter = self.ports.iter().any(|p| p.name == self.selected_port && p.is_likely_cutter);
-                        let has_port = !self.selected_port.is_empty();
-
-                        let (pill_bg, dot_color, status_text) = if has_cutter {
-                            (Color32::from_rgb(16, 42, 30), Color32::from_rgb(34, 197, 94), "Cutter Ready")
-                        } else if has_port {
-                            (Color32::from_rgb(44, 36, 20), Color32::from_rgb(234, 179, 8), "Connected")
-                        } else {
-                            (Color32::from_rgb(34, 36, 44), Color32::from_rgb(148, 163, 184), "Offline / No Device")
-                        };
-
-                        egui::Frame::NONE
-                            .fill(pill_bg)
-                            .corner_radius(egui::CornerRadius::same(6))
-                            .inner_margin(egui::Margin::symmetric(8, 4))
-                            .show(ui, |ui| {
-                                ui.horizontal(|ui| {
-                                    ui.colored_label(dot_color, icons::PLUG);
-                                    ui.label(egui::RichText::new(status_text).size(11.0).strong().color(Color32::WHITE));
-                                });
-                            });
-
-                        ui.add_space(3.0);
-
-                        let old_port = self.selected_port.clone();
-                        let selected_label = if self.selected_port.is_empty() {
-                            "Select Device...".to_string()
-                        } else {
-                            self.selected_port.clone()
-                        };
-                        egui::ComboBox::from_id_salt("right_panel_port_combo")
-                            .selected_text(selected_label)
-                            .width(ui.available_width() - 8.0)
-                            .show_ui(ui, |ui| {
-                                if self.ports.is_empty() {
-                                    ui.label(egui::RichText::new("No serial devices detected").italics().color(Color32::GRAY));
-                                } else {
-                                    for p in &self.ports {
-                                        let label = if p.is_likely_cutter {
-                                            format!("{} (Cutter)", p.name)
-                                        } else {
-                                            p.name.clone()
-                                        };
-                                        let resp = ui.selectable_value(&mut self.selected_port, p.name.clone(), label);
-                                        if !p.description.is_empty() {
-                                            resp.on_hover_text(&p.description);
-                                        }
-                                    }
-                                }
-                            });
-                        if self.selected_port != old_port {
-                            self.notify_port_config_changed();
-                        }
-
-                        if self.developer_mode {
-                            ui.add_space(4.0);
-                            ui.horizontal(|ui| {
-                                ui.label("Baud:");
-                                if ui.radio_value(&mut self.baud, 9600, "9600").changed()
-                                    || ui.radio_value(&mut self.baud, 38400, "38400").changed()
-                                {
-                                    self.notify_port_config_changed();
-                                }
-                            });
-
-                            ui.horizontal(|ui| {
-                                ui.label("Flow:");
-                                let old_flow = self.flow_mode;
-                                egui::ComboBox::from_id_salt("right_flow_ctrl_combo")
-                                    .selected_text(self.flow_mode.to_string())
-                                    .show_ui(ui, |ui| {
-                                        ui.selectable_value(&mut self.flow_mode, FlowControlMode::None, "Paced");
-                                        ui.selectable_value(&mut self.flow_mode, FlowControlMode::Hardware, "RTS/CTS");
-                                        ui.selectable_value(&mut self.flow_mode, FlowControlMode::Software, "XON/XOFF");
-                                    });
-                                if self.flow_mode != old_flow {
-                                    self.notify_port_config_changed();
-                                }
-                            });
-                        }
-                    });
-
-                    ui.add_space(4.0);
-
-                    // --- 2. Digital Readout (DRO) & Zeroing ---
-                    ui.group(|ui| {
-                        ui.horizontal(|ui| {
-                            ui.label(egui::RichText::new("Head Coordinates (DRO)").strong().size(12.0));
-                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                if ui.small_button("Zero").on_hover_text("Set current carriage position as 0,0").clicked() {
-                                    self.set_origin_here();
-                                }
-                            });
-                        });
-
-                        // Monospace LCD Display Card
-                        egui::Frame::NONE
-                            .fill(Color32::from_rgb(14, 16, 22))
-                            .corner_radius(egui::CornerRadius::same(6))
-                            .stroke(Stroke::new(1.0_f32, Color32::from_rgb(38, 42, 58)))
-                            .inner_margin(egui::Margin::symmetric(10, 8))
-                            .show(ui, |ui| {
-                                ui.horizontal(|ui| {
-                                    ui.label(egui::RichText::new("X:").monospace().color(Color32::from_rgb(255, 100, 100)));
-                                    ui.label(egui::RichText::new(format!("{:>+6.1} mm", self.est_pos_x)).monospace().strong().size(14.0).color(Color32::WHITE));
-                                    ui.separator();
-                                    ui.label(egui::RichText::new("Y:").monospace().color(Color32::from_rgb(100, 255, 120)));
-                                    ui.label(egui::RichText::new(format!("{:>+6.1} mm", self.est_pos_y)).monospace().strong().size(14.0).color(Color32::WHITE));
-                                });
-                            });
-
-                        ui.add_space(3.0);
-                        ui.horizontal(|ui| {
-                            ui.label("Go X:");
-                            ui.add(egui::DragValue::new(&mut self.target_move_x).speed(1.0).max_decimals(1).suffix(" mm"));
-                            ui.label("Y:");
-                            ui.add(egui::DragValue::new(&mut self.target_move_y).speed(1.0).max_decimals(1).suffix(" mm"));
-                            if ui.button("Go").on_hover_text("Rapidly travel tool head to absolute coordinates (blade lifted)").clicked() {
-                                self.move_to_position(self.target_move_x, self.target_move_y);
-                            }
-                        });
-
-                        ui.add_space(4.0);
-
-                        ui.vertical_centered_justified(|ui| {
-                            if ui.button(format!("{} Set Origin (Here)", icons::CROSSHAIR)).on_hover_text("Zero coordinates at current blade position without moving motors").clicked() {
-                                self.set_origin_here();
-                            }
-                            if ui.button(format!("{} Return to Origin (0,0)", icons::HOUSE)).on_hover_text("Physically rapid travel tool carriage and feed back to 0,0").clicked() {
-                                self.go_home();
-                            }
-                        });
-                    });
-
-                    ui.add_space(4.0);
-
-                    // --- 3. Precision Jog Controller ---
-                    ui.group(|ui| {
-                        ui.label(egui::RichText::new("Precision Jog").strong().size(12.0));
-
-                        ui.horizontal_wrapped(|ui| {
-                            ui.label(egui::RichText::new("Step:").size(11.0).color(Color32::GRAY));
-                            for &s in &[1.0, 5.0, 10.0, 50.0, 100.0] {
-                                let label = format!("{}mm", s as i32);
-                                let selected = (self.jog_step_mm - s).abs() < 0.1;
-                                if ui.selectable_label(selected, label).clicked() {
-                                    self.jog_step_mm = s;
-                                }
-                            }
-                        });
-
-                        ui.add_space(6.0);
-
-                        ui.vertical_centered(|ui| {
-                            if ui.add_sized([130.0, 28.0], egui::Button::new(format!("{} Feed Out (+)", icons::ARROW_UP))).on_hover_text("Feed vinyl forward").clicked() {
-                                self.jog_feed(self.jog_step_mm);
-                            }
-
-                            ui.add_space(2.0);
-
-                            ui.horizontal(|ui| {
-                                let total_w = 78.0 + 72.0 + 78.0 + 8.0;
-                                ui.add_space(((ui.available_width() - total_w) / 2.0).max(0.0));
-                                if ui.add_sized([78.0, 28.0], egui::Button::new(format!("{} Left", icons::ARROW_LEFT))).on_hover_text("Move carriage left").clicked() {
-                                    self.jog_carriage(self.jog_step_mm);
-                                }
-                                if ui.add_sized([72.0, 28.0], egui::Button::new(format!("{} Home", icons::HOUSE))).on_hover_text("Return to Origin 0,0").clicked() {
-                                    self.go_home();
-                                }
-                                if ui.add_sized([78.0, 28.0], egui::Button::new(format!("Right {}", icons::ARROW_RIGHT))).on_hover_text("Move carriage right").clicked() {
-                                    self.jog_carriage(-self.jog_step_mm);
-                                }
-                            });
-
-                            ui.add_space(2.0);
-
-                            if ui.add_sized([130.0, 28.0], egui::Button::new(format!("{} Retract (-)", icons::ARROW_DOWN))).on_hover_text("Retract vinyl backward").clicked() {
-                                self.jog_feed(-self.jog_step_mm);
-                            }
-                        });
-                    });
-
-                    ui.add_space(4.0);
-
-                    // --- 4. Vinyl Media Feed & Diagnostics ---
-                    ui.group(|ui| {
-                        ui.label(egui::RichText::new("Media Feed & Tool").strong().size(12.0));
-
-                        ui.horizontal(|ui| {
-                            let w = ((ui.available_width() - 8.0) / 2.0).max(40.0);
-                            if ui.add_sized([w, 26.0], egui::Button::new("+100 mm Feed")).on_hover_text("Advance vinyl 100mm forward").clicked() {
-                                self.feed_out(100.0);
-                            }
-                            if ui.add_sized([w, 26.0], egui::Button::new("-100 mm Retract")).on_hover_text("Pull vinyl 100mm back").clicked() {
-                                self.feed_out(-100.0);
-                            }
-                        });
-
-                        if self.developer_mode {
-                            ui.add_space(4.0);
-                            ui.horizontal(|ui| {
-                                let w = ((ui.available_width() - 16.0) / 3.0).max(35.0);
-                                if ui.add_sized([w, 26.0], egui::Button::new("Tap")).on_hover_text("Quickly touch blade down and lift").clicked() {
-                                    self.pen_tap();
-                                }
-                                if ui.add_sized([w, 26.0], egui::Button::new("Drop")).on_hover_text("Lower blade/pen").clicked() {
-                                    self.pen_drop();
-                                }
-                                if ui.add_sized([w, 26.0], egui::Button::new("Lift")).on_hover_text("Raise blade/pen").clicked() {
-                                    self.pen_lift();
-                                }
-                            });
-
-                            ui.add_space(4.0);
-                            if ui.add_sized([ui.available_width(), 26.0], egui::Button::new(format!("{} Axis Test Pattern", icons::COMPASS))).on_hover_text("Cut 20x20mm test pattern with X/Y directional indicators").clicked() {
-                                self.execute_axis_test_pattern();
-                            }
-                            if ui.add_sized([ui.available_width(), 26.0], egui::Button::new("Reset Machine (IN;SP1;)")).clicked() {
-                                self.machine_reset();
-                            }
-                        }
-                    });
-                });
+        let mut gx = 0.0;
+        while gx <= grid_w {
+            let is_major = (gx as i32 % 50) == 0;
+            let (p0, p1) = match self.canvas_origin_corner {
+                CanvasOriginCorner::BottomLeft => (
+                    Pos2::new(origin.x + (gx * effective_zoom), origin.y),
+                    Pos2::new(origin.x + (gx * effective_zoom), origin.y - (grid_h * effective_zoom)),
+                ),
+                CanvasOriginCorner::BottomRight => (
+                    Pos2::new(origin.x - (gx * effective_zoom), origin.y),
+                    Pos2::new(origin.x - (gx * effective_zoom), origin.y - (grid_h * effective_zoom)),
+                ),
+                CanvasOriginCorner::TopLeft => (
+                    Pos2::new(origin.x + (gx * effective_zoom), origin.y),
+                    Pos2::new(origin.x + (gx * effective_zoom), origin.y + (grid_h * effective_zoom)),
+                ),
+            };
+            if canvas_rect.x_range().contains(p0.x) || canvas_rect.x_range().contains(p1.x) {
+                painter.line_segment([p0, p1], if is_major { major_stroke } else { minor_stroke });
+            }
+            gx += minor_step;
         }
 
-        // Central Panel: Interactive CAD Canvas
-        egui::CentralPanel::default().show(ctx, |ui| {
-            // Top Toolbar inside Canvas
-            ui.horizontal(|ui| {
-                ui.label(egui::RichText::new("Interactive CAD Canvas").strong().size(13.0));
-                ui.separator();
-                ui.label({
-                    let mut w = self.custom_width_mm;
-                    let mut h = self.custom_height_mm;
-                    if let Some(out) = &self.canvas_cache {
-                        let mut min_x = f64::MAX;
-                        let mut min_y = f64::MAX;
-                        let mut max_x = f64::MIN;
-                        let mut max_y = f64::MIN;
-                        for path in &out.active_paths {
-                            for pt in path {
-                                if pt.x < min_x { min_x = pt.x; }
-                                if pt.x > max_x { max_x = pt.x; }
-                                if pt.y < min_y { min_y = pt.y; }
-                                if pt.y > max_y { max_y = pt.y; }
-                            }
-                        }
-                        if min_x <= max_x && min_y <= max_y {
-                            w = (max_x - min_x).max(0.0);
-                            h = (max_y - min_y).max(0.0);
-                        }
-                    }
-                    egui::RichText::new(format!("Cut Dimensions: {:.1} mm × {:.1} mm", w, h))
-                        .strong()
-                        .color(Color32::from_rgb(0, 200, 255))
-                });
-
-                let sel_p = self.selected_paths_count();
-                let tot_p = self.total_paths_count();
-                let sel_color = if sel_p > 0 {
-                    Color32::from_rgb(0, 210, 255)
-                } else {
-                    Color32::from_rgb(255, 100, 100)
-                };
-                ui.label(
-                    egui::RichText::new(format!("|  Paths: {}/{} Selected", sel_p, tot_p))
-                        .color(sel_color),
-                );
-
-                if self.add_weeding_box {
-                    ui.label(
-                        egui::RichText::new(format!(
-                            "|  Weeding: {:.1} mm × {:.1} mm",
-                            self.custom_width_mm + (self.weeding_margin * 2.0),
-                            self.custom_height_mm + (self.weeding_margin * 2.0)
-                        ))
-                        .color(Color32::from_rgb(255, 215, 0)),
-                    );
-                }
-
-                ui.separator();
-                egui::ComboBox::from_id_salt("canvas_origin_selector")
-                    .selected_text(self.canvas_origin_corner.name())
-                    .show_ui(ui, |ui| {
-                        ui.selectable_value(
-                            &mut self.canvas_origin_corner,
-                            CanvasOriginCorner::BottomRight,
-                            "Bottom-Right (Machine Standard)",
-                        );
-                        ui.selectable_value(
-                            &mut self.canvas_origin_corner,
-                            CanvasOriginCorner::BottomLeft,
-                            "Bottom-Left (CAD Standard)",
-                        );
-                        ui.selectable_value(
-                            &mut self.canvas_origin_corner,
-                            CanvasOriginCorner::TopLeft,
-                            "Top-Left (Screen Standard)",
-                        );
-                    });
-
-                ui.separator();
-                let ruler_btn = if self.show_rulers {
-                    egui::Button::new(format!("{} Ruler", icons::RULER))
-                        .fill(Color32::from_rgb(0, 100, 140))
-                } else {
-                    egui::Button::new(format!("{} Ruler", icons::RULER))
-                };
-                if ui
-                    .add(ruler_btn)
-                    .on_hover_text("Toggle metric CAD edge rulers on/off")
-                    .clicked()
-                {
-                    self.show_rulers = !self.show_rulers;
-                }
-
-                // Canvas Zoom Controls on the Right
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui.small_button(format!("{} Fit View", icons::ARROWS_OUT)).on_hover_text("Reset Pan and Zoom to fit artwork").clicked() {
-                        self.canvas_zoom = 1.0;
-                        self.canvas_pan = Vec2::ZERO;
-                    }
-                    if ui.small_button("1:1").on_hover_text("Reset to 100% Zoom").clicked() {
-                        self.canvas_zoom = 1.0;
-                    }
-                    if ui.small_button(icons::MAGNIFYING_GLASS_MINUS).on_hover_text("Zoom Out").clicked() {
-                        self.canvas_zoom = (self.canvas_zoom * 0.85).max(0.2);
-                    }
-                    ui.label(egui::RichText::new(format!("{:.0}%", self.canvas_zoom * 100.0)).size(11.0).monospace().color(Color32::GRAY));
-                    if ui.small_button(icons::MAGNIFYING_GLASS_PLUS).on_hover_text("Zoom In").clicked() {
-                        self.canvas_zoom = (self.canvas_zoom * 1.15).min(8.0);
-                    }
-                });
-            });
-            ui.separator();
-
-            let (response, painter) =
-                ui.allocate_painter(ui.available_size(), egui::Sense::drag());
-            let canvas_rect = response.rect;
-
-            // Pan with mouse drag
-            if response.dragged_by(egui::PointerButton::Secondary)
-                || response.dragged_by(egui::PointerButton::Middle)
-                || (response.dragged_by(egui::PointerButton::Primary) && ui.input(|i| i.modifiers.alt))
-            {
-                self.canvas_pan += response.drag_delta();
-            }
-
-            // Zoom with scroll wheel
-            let scroll = ctx.input(|i| i.raw_scroll_delta.y);
-            if canvas_rect.contains(ctx.input(|i| i.pointer.hover_pos().unwrap_or_default())) && scroll.abs() > 0.1 {
-                let zoom_factor = if scroll > 0.0 { 1.08 } else { 0.92 };
-                self.canvas_zoom = (self.canvas_zoom * zoom_factor).clamp(0.2, 8.0);
-            }
-
-            // Draw deep CAD canvas background
-            painter.rect_filled(canvas_rect, 0.0, Color32::from_rgb(17, 18, 24));
-
-            let base_origin = match self.canvas_origin_corner {
-                CanvasOriginCorner::BottomLeft => canvas_rect.left_bottom() + Vec2::new(50.0, -50.0),
-                CanvasOriginCorner::BottomRight => canvas_rect.right_bottom() - Vec2::new(50.0, 50.0),
-                CanvasOriginCorner::TopLeft => canvas_rect.left_top() + Vec2::new(50.0, 50.0),
+        let mut gy = 0.0;
+        while gy <= grid_h {
+            let is_major = (gy as i32 % 50) == 0;
+            let (p0, p1) = match self.canvas_origin_corner {
+                CanvasOriginCorner::BottomLeft => (
+                    Pos2::new(origin.x, origin.y - (gy * effective_zoom)),
+                    Pos2::new(origin.x + (grid_w * effective_zoom), origin.y - (gy * effective_zoom)),
+                ),
+                CanvasOriginCorner::BottomRight => (
+                    Pos2::new(origin.x, origin.y - (gy * effective_zoom)),
+                    Pos2::new(origin.x - (grid_w * effective_zoom), origin.y - (gy * effective_zoom)),
+                ),
+                CanvasOriginCorner::TopLeft => (
+                    Pos2::new(origin.x, origin.y + (gy * effective_zoom)),
+                    Pos2::new(origin.x + (grid_w * effective_zoom), origin.y + (gy * effective_zoom)),
+                ),
             };
-            let origin = base_origin + self.canvas_pan;
-
-            // Transform paths (cached — only recomputes when transform-relevant state changes)
-            self.ensure_transform_computed();
-            let output = self.canvas_cache.as_ref().unwrap().clone();
-            let has_paths = !output.active_paths.is_empty() || !output.inactive_paths.is_empty();
-
-            // Compute actual output bounds (accounts for mirror, scale, flip, etc.)
-            let (out_min_x, out_min_y, out_max_x, out_max_y) = {
-                let mut min_x = f64::MAX;
-                let mut min_y = f64::MAX;
-                let mut max_x = f64::MIN;
-                let mut max_y = f64::MIN;
-                for path in &output.active_paths {
-                    for pt in path {
-                        if pt.x < min_x { min_x = pt.x; }
-                        if pt.x > max_x { max_x = pt.x; }
-                        if pt.y < min_y { min_y = pt.y; }
-                        if pt.y > max_y { max_y = pt.y; }
-                    }
-                }
-                if let Some(wbox) = &output.weeding_box {
-                    for pt in wbox {
-                        if pt.x < min_x { min_x = pt.x; }
-                        if pt.x > max_x { max_x = pt.x; }
-                        if pt.y < min_y { min_y = pt.y; }
-                        if pt.y > max_y { max_y = pt.y; }
-                    }
-                }
-                if min_x <= max_x && min_y <= max_y {
-                    (min_x, min_y, max_x, max_y)
-                } else {
-                    (0.0, 0.0, 0.0, 0.0)
-                }
-            };
-
-            let max_w = ((out_max_x - out_min_x).max(0.0) + (self.weeding_margin * 2.0)).max(10.0);
-            let max_h = ((out_max_y - out_min_y).max(0.0) + (self.weeding_margin * 2.0)).max(10.0);
-            let max_dim = (max_w.max(max_h)) as f32;
-            let avail_w = (canvas_rect.width() - 120.0).max(50.0);
-            let avail_h = (canvas_rect.height() - 120.0).max(50.0);
-            let auto_fit_zoom = (avail_w / max_dim).min(avail_h / max_dim).clamp(0.2, 10.0);
-            let effective_zoom = auto_fit_zoom * self.canvas_zoom;
-
-            let origin_corner = self.canvas_origin_corner;
-
-            // Canvas shows design as-is; canvas and HP-GL use identical transform output.
-            let (min_sx, max_sx) = {
-                let mut min_val = f32::MAX;
-                let mut max_val = f32::MIN;
-                let mut check_pt = |pt: &kurbo::Point| {
-                    let sx = pt.x as f32;
-                    if sx < min_val { min_val = sx; }
-                    if sx > max_val { max_val = sx; }
-                };
-                if let Some(wbox) = &output.weeding_box {
-                    for pt in wbox { check_pt(pt); }
-                }
-                for p in &output.active_paths {
-                    for pt in p { check_pt(pt); }
-                }
-                for p in &output.inactive_paths {
-                    for pt in p { check_pt(pt); }
-                }
-                if min_val > max_val {
-                    (0.0_f32, (self.custom_width_mm + self.pos_x_mm + (self.weeding_margin * 2.0)).max(10.0) as f32)
-                } else {
-                    (min_val, max_val)
-                }
-            };
-
-            let to_screen = |pt: kurbo::Point| -> Pos2 {
-                // Canvas and HP-GL use identical transform output — no swap_xy applied.
-                let sx = pt.x as f32;
-                let sy = pt.y as f32;
-                match origin_corner {
-                    CanvasOriginCorner::BottomRight => {
-                        Pos2::new(
-                            origin.x - ((max_sx + min_sx - sx) * effective_zoom),
-                            origin.y - (sy * effective_zoom),
-                        )
-                    }
-                    CanvasOriginCorner::BottomLeft => {
-                        Pos2::new(origin.x + (sx * effective_zoom), origin.y - (sy * effective_zoom))
-                    }
-                    CanvasOriginCorner::TopLeft => {
-                        Pos2::new(origin.x + (sx * effective_zoom), origin.y + (sy * effective_zoom))
-                    }
-                }
-            };
-
-            // Draw Metric CAD Grid (10mm minor, 50mm major)
-            if effective_zoom > 0.3 {
-                let minor_step = if effective_zoom > 1.8 { 10.0 } else { 50.0 };
-                let grid_w = ((self.custom_width_mm + self.pos_x_mm).max(100.0) * 1.3) as f32;
-                let grid_h = ((self.custom_height_mm + self.pos_y_mm).max(100.0) * 1.3) as f32;
-
-                let minor_stroke = Stroke::new(0.5_f32, Color32::from_rgb(26, 28, 38));
-                let major_stroke = Stroke::new(0.8_f32, Color32::from_rgb(38, 42, 58));
-
-                let mut gx = 0.0;
-                while gx <= grid_w {
-                    let is_major = (gx as i32 % 50) == 0;
-                    let (p0, p1) = match origin_corner {
-                        CanvasOriginCorner::BottomLeft => (
-                            Pos2::new(origin.x + (gx * effective_zoom), origin.y),
-                            Pos2::new(origin.x + (gx * effective_zoom), origin.y - (grid_h * effective_zoom)),
-                        ),
-                        CanvasOriginCorner::BottomRight => (
-                            Pos2::new(origin.x - (gx * effective_zoom), origin.y),
-                            Pos2::new(origin.x - (gx * effective_zoom), origin.y - (grid_h * effective_zoom)),
-                        ),
-                        CanvasOriginCorner::TopLeft => (
-                            Pos2::new(origin.x + (gx * effective_zoom), origin.y),
-                            Pos2::new(origin.x + (gx * effective_zoom), origin.y + (grid_h * effective_zoom)),
-                        ),
-                    };
-                    if canvas_rect.x_range().contains(p0.x) || canvas_rect.x_range().contains(p1.x) {
-                        painter.line_segment([p0, p1], if is_major { major_stroke } else { minor_stroke });
-                    }
-                    gx += minor_step;
-                }
-
-                let mut gy = 0.0;
-                while gy <= grid_h {
-                    let is_major = (gy as i32 % 50) == 0;
-                    let (p0, p1) = match origin_corner {
-                        CanvasOriginCorner::BottomLeft => (
-                            Pos2::new(origin.x, origin.y - (gy * effective_zoom)),
-                            Pos2::new(origin.x + (grid_w * effective_zoom), origin.y - (gy * effective_zoom)),
-                        ),
-                        CanvasOriginCorner::BottomRight => (
-                            Pos2::new(origin.x, origin.y - (gy * effective_zoom)),
-                            Pos2::new(origin.x - (grid_w * effective_zoom), origin.y - (gy * effective_zoom)),
-                        ),
-                        CanvasOriginCorner::TopLeft => (
-                            Pos2::new(origin.x, origin.y + (gy * effective_zoom)),
-                            Pos2::new(origin.x + (grid_w * effective_zoom), origin.y + (gy * effective_zoom)),
-                        ),
-                    };
-                    if canvas_rect.y_range().contains(p0.y) || canvas_rect.y_range().contains(p1.y) {
-                        painter.line_segment([p0, p1], if is_major { major_stroke } else { minor_stroke });
-                    }
-                    gy += minor_step;
-                }
+            if canvas_rect.y_range().contains(p0.y) || canvas_rect.y_range().contains(p1.y) {
+                painter.line_segment([p0, p1], if is_major { major_stroke } else { minor_stroke });
             }
+            gy += minor_step;
+        }
+    }
 
-            // Origin marker (0, 0)
-            painter.circle_filled(origin, 5.0, Color32::from_rgb(239, 68, 68));
-            painter.circle_stroke(origin, 8.0, Stroke::new(1.0_f32, Color32::from_rgb(239, 68, 68)));
+    fn render_canvas_origin_guides(
+        &self,
+        painter: &egui::Painter,
+        origin: Pos2,
+        effective_zoom: f32,
+        palette: &ThemePalette,
+    ) {
+        painter.circle_filled(origin, 4.5, palette.origin_color);
+        painter.circle_stroke(origin, 7.5, Stroke::new(1.0_f32, palette.origin_color));
 
-            // Draw axis guides
-            let axis_len = 65.0 * effective_zoom.clamp(0.6, 1.2);
-            match self.canvas_origin_corner {
-                CanvasOriginCorner::BottomLeft => {
-                    painter.text(
-                        origin + Vec2::new(10.0, 10.0),
-                        egui::Align2::LEFT_TOP,
-                        "Origin (0,0)",
-                        egui::FontId::monospace(11.0),
-                        Color32::from_rgb(240, 240, 240),
-                    );
+        let axis_len = 56.0 * effective_zoom.clamp(0.65, 1.2);
+        let (label_offset, label_align, x_vec, x_align, y_vec, y_align) = match self.canvas_origin_corner {
+            CanvasOriginCorner::BottomLeft => (
+                Vec2::new(10.0, 10.0),
+                egui::Align2::LEFT_TOP,
+                Vec2::new(axis_len, 0.0),
+                egui::Align2::LEFT_CENTER,
+                Vec2::new(0.0, -axis_len),
+                egui::Align2::CENTER_BOTTOM,
+            ),
+            CanvasOriginCorner::BottomRight => (
+                Vec2::new(-10.0, 10.0),
+                egui::Align2::RIGHT_TOP,
+                Vec2::new(-axis_len, 0.0),
+                egui::Align2::RIGHT_CENTER,
+                Vec2::new(0.0, -axis_len),
+                egui::Align2::CENTER_BOTTOM,
+            ),
+            CanvasOriginCorner::TopLeft => (
+                Vec2::new(10.0, -10.0),
+                egui::Align2::LEFT_BOTTOM,
+                Vec2::new(axis_len, 0.0),
+                egui::Align2::LEFT_CENTER,
+                Vec2::new(0.0, axis_len),
+                egui::Align2::CENTER_TOP,
+            ),
+        };
 
-                    // +Width (Carriage) extends Rightward
-                    painter.line_segment(
-                        [origin, origin + Vec2::new(axis_len, 0.0)],
-                        Stroke::new(1.5_f32, Color32::from_rgb(239, 68, 68)),
-                    );
-                    painter.text(
-                        origin + Vec2::new(axis_len + 4.0, 0.0),
-                        egui::Align2::LEFT_CENTER,
-                        "+Width (Carriage)",
-                        egui::FontId::monospace(10.0),
-                        Color32::from_rgb(255, 120, 120),
-                    );
+        painter.text(
+            origin + label_offset,
+            label_align,
+            "Origin (0,0)",
+            egui::FontId::monospace(10.5),
+            palette.text_primary,
+        );
+        painter.line_segment([origin, origin + x_vec], Stroke::new(1.5_f32, palette.axis_x));
+        let x_pad = Vec2::new(if x_vec.x < 0.0 { -4.0 } else { 4.0 }, 0.0);
+        painter.text(
+            origin + x_vec + x_pad,
+            x_align,
+            "+Width (Carriage)",
+            egui::FontId::monospace(10.0),
+            palette.axis_x,
+        );
 
-                    // +Length (Feed) extends Upward
-                    painter.line_segment(
-                        [origin, origin + Vec2::new(0.0, -axis_len)],
-                        Stroke::new(1.5_f32, Color32::from_rgb(34, 197, 94)),
-                    );
-                    painter.text(
-                        origin + Vec2::new(0.0, -axis_len - 4.0),
-                        egui::Align2::CENTER_BOTTOM,
-                        "+Length (Feed)",
-                        egui::FontId::monospace(10.0),
-                        Color32::from_rgb(100, 255, 140),
-                    );
-                }
-                CanvasOriginCorner::BottomRight => {
-                    painter.text(
-                        origin + Vec2::new(-10.0, 10.0),
-                        egui::Align2::RIGHT_TOP,
-                        "Origin (0,0)",
-                        egui::FontId::monospace(11.0),
-                        Color32::from_rgb(240, 240, 240),
-                    );
+        painter.line_segment([origin, origin + y_vec], Stroke::new(1.5_f32, palette.axis_y));
+        let y_pad = Vec2::new(0.0, if y_vec.y < 0.0 { -4.0 } else { 4.0 });
+        painter.text(
+            origin + y_vec + y_pad,
+            y_align,
+            "+Length (Feed)",
+            egui::FontId::monospace(10.0),
+            palette.axis_y,
+        );
+    }
 
-                    // +Width (Carriage) extends Leftward
-                    painter.line_segment(
-                        [origin, origin + Vec2::new(-axis_len, 0.0)],
-                        Stroke::new(1.5_f32, Color32::from_rgb(239, 68, 68)),
-                    );
-                    painter.text(
-                        origin + Vec2::new(-axis_len - 4.0, 0.0),
-                        egui::Align2::RIGHT_CENTER,
-                        "+Width (Carriage)",
-                        egui::FontId::monospace(10.0),
-                        Color32::from_rgb(255, 120, 120),
-                    );
+    fn render_canvas_huds(
+        &self,
+        painter: &egui::Painter,
+        canvas_rect: egui::Rect,
+        has_paths: bool,
+        has_weeding: bool,
+        palette: &ThemePalette,
+    ) {
+        let inactive_stroke = Stroke::new(1.0_f32, palette.path_inactive);
+        let active_stroke = Stroke::new(1.9_f32, palette.path_active);
+        let box_stroke = Stroke::new(1.8_f32, palette.weeding_box);
+        let (w_mm, h_mm) = self.active_canvas_dimensions();
+        let sel_p = self.selected_paths_count();
+        let tot_p = self.total_paths_count();
 
-                    // +Length (Feed) extends Upward
-                    painter.line_segment(
-                        [origin, origin + Vec2::new(0.0, -axis_len)],
-                        Stroke::new(1.5_f32, Color32::from_rgb(34, 197, 94)),
-                    );
-                    painter.text(
-                        origin + Vec2::new(0.0, -axis_len - 4.0),
-                        egui::Align2::CENTER_BOTTOM,
-                        "+Length (Feed)",
-                        egui::FontId::monospace(10.0),
-                        Color32::from_rgb(100, 255, 140),
-                    );
-                }
-                CanvasOriginCorner::TopLeft => {
-                    painter.text(
-                        origin + Vec2::new(10.0, -10.0),
-                        egui::Align2::LEFT_BOTTOM,
-                        "Origin (0,0)",
-                        egui::FontId::monospace(11.0),
-                        Color32::from_rgb(240, 240, 240),
-                    );
+        let mode_tag = if self.preview_machine_axes { "Machine HP-GL" } else { "Design" };
+        let info_text = if has_weeding {
+            format!(
+                "[{}]  Cut: {:.1} × {:.1} mm  ·  Paths: {}/{}  ·  Weeding: {:.1} × {:.1} mm",
+                mode_tag,
+                w_mm,
+                h_mm,
+                sel_p,
+                tot_p,
+                self.custom_width_mm + self.weeding_margin * 2.0,
+                self.custom_height_mm + self.weeding_margin * 2.0,
+            )
+        } else {
+            format!("[{}]  Cut: {:.1} × {:.1} mm  ·  Paths: {}/{}", mode_tag, w_mm, h_mm, sel_p, tot_p)
+        };
 
-                    // +Width (Carriage) extends Rightward
-                    painter.line_segment(
-                        [origin, origin + Vec2::new(axis_len, 0.0)],
-                        Stroke::new(1.5_f32, Color32::from_rgb(239, 68, 68)),
-                    );
-                    painter.text(
-                        origin + Vec2::new(axis_len + 4.0, 0.0),
-                        egui::Align2::LEFT_CENTER,
-                        "+Width (Carriage)",
-                        egui::FontId::monospace(10.0),
-                        Color32::from_rgb(255, 120, 120),
-                    );
-
-                    // +Length (Feed) extends Downward
-                    painter.line_segment(
-                        [origin, origin + Vec2::new(0.0, axis_len)],
-                        Stroke::new(1.5_f32, Color32::from_rgb(34, 197, 94)),
-                    );
-                    painter.text(
-                        origin + Vec2::new(0.0, axis_len + 4.0),
-                        egui::Align2::CENTER_TOP,
-                        "+Length (Feed)",
-                        egui::FontId::monospace(10.0),
-                        Color32::from_rgb(100, 255, 140),
-                    );
-                }
-            }
-
-            if has_paths {
-                // 1. Draw inactive / unselected paths in dimmed dark slate
-                let inactive_stroke = Stroke::new(1.0_f32, Color32::from_rgb(60, 65, 80));
-                for path in &output.inactive_paths {
-                    if path.len() < 2 {
-                        continue;
-                    }
-                    for i in 0..path.len() - 1 {
-                        let p0 = to_screen(path[i]);
-                        let p1 = to_screen(path[i + 1]);
-
-                        if canvas_rect.contains(p0) || canvas_rect.contains(p1) {
-                            painter.line_segment([p0, p1], inactive_stroke);
-                        }
-                    }
-                }
-
-                // 2. Draw active / selected paths in vibrant Neon Cyan
-                let active_stroke = Stroke::new(1.8_f32, Color32::from_rgb(0, 210, 255));
-                for path in &output.active_paths {
-                    if path.len() < 2 {
-                        continue;
-                    }
-                    for i in 0..path.len() - 1 {
-                        let p0 = to_screen(path[i]);
-                        let p1 = to_screen(path[i + 1]);
-
-                        if canvas_rect.contains(p0) || canvas_rect.contains(p1) {
-                            painter.line_segment([p0, p1], active_stroke);
-                        }
-                    }
-                }
-
-                // 3. Draw Weeding Box in Gold / Amber
-                if let Some(wbox) = &output.weeding_box {
-                    let box_stroke = Stroke::new(2.0_f32, Color32::from_rgb(245, 158, 11));
-                    for i in 0..wbox.len() - 1 {
-                        let p0 = to_screen(wbox[i]);
-                        let p1 = to_screen(wbox[i + 1]);
-                        painter.line_segment([p0, p1], box_stroke);
-                    }
-                    let p_wbox_label = to_screen(wbox[0]);
-                    let (wbox_offset, wbox_align) = match self.canvas_origin_corner {
-                        CanvasOriginCorner::BottomLeft | CanvasOriginCorner::BottomRight => {
-                            (Vec2::new(4.0, -4.0), egui::Align2::LEFT_BOTTOM)
-                        }
-                        CanvasOriginCorner::TopLeft => (Vec2::new(4.0, 4.0), egui::Align2::LEFT_TOP),
-                    };
-                    painter.text(
-                        p_wbox_label + wbox_offset,
-                        wbox_align,
-                        "Weeding Border",
-                        egui::FontId::monospace(10.0),
-                        Color32::from_rgb(245, 158, 11),
-                    );
-                }
-
-                // 4. Floating Legend Card
-                let legend_rect = match self.canvas_origin_corner {
-                    CanvasOriginCorner::BottomLeft => egui::Rect::from_min_size(
-                        canvas_rect.right_bottom() - Vec2::new(190.0, 98.0),
-                        Vec2::new(180.0, 62.0),
-                    ),
-                    CanvasOriginCorner::BottomRight => egui::Rect::from_min_size(
-                        canvas_rect.left_bottom() + Vec2::new(16.0, -98.0),
-                        Vec2::new(180.0, 62.0),
-                    ),
-                    CanvasOriginCorner::TopLeft => egui::Rect::from_min_size(
-                        canvas_rect.right_bottom() - Vec2::new(190.0, 70.0),
-                        Vec2::new(180.0, 62.0),
-                    ),
+        let info_galley = painter.layout_no_wrap(
+            info_text,
+            egui::FontId::monospace(10.5),
+            palette.text_primary,
+        );
+        let info_w = info_galley.size().x + 20.0;
+        let info_rect = match self.canvas_origin_corner {
+            CanvasOriginCorner::BottomLeft | CanvasOriginCorner::BottomRight => {
+                let x = if self.canvas_origin_corner == CanvasOriginCorner::BottomLeft {
+                    canvas_rect.min.x + if self.show_rulers { 38.0 } else { 12.0 }
+                } else {
+                    canvas_rect.min.x + 12.0
                 };
-                painter.rect(
-                    legend_rect,
-                    egui::CornerRadius::same(6),
-                    Color32::from_rgba_unmultiplied(16, 18, 24, 210),
-                    Stroke::new(1.0_f32, Color32::from_rgb(38, 42, 56)),
-                    egui::StrokeKind::Outside,
-                );
+                egui::Rect::from_min_size(Pos2::new(x, canvas_rect.min.y + 12.0), Vec2::new(info_w, 24.0))
+            }
+            CanvasOriginCorner::TopLeft => {
+                let x = canvas_rect.min.x + if self.show_rulers { 38.0 } else { 12.0 };
+                egui::Rect::from_min_size(Pos2::new(x, canvas_rect.max.y - 36.0), Vec2::new(info_w, 24.0))
+            }
+        };
+        painter.rect(
+            info_rect,
+            egui::CornerRadius::same(6),
+            palette.hud_bg,
+            Stroke::new(1.0_f32, palette.hud_border),
+            egui::StrokeKind::Outside,
+        );
+        painter.galley(
+            Pos2::new(info_rect.min.x + 10.0, info_rect.center().y - info_galley.size().y / 2.0),
+            info_galley,
+            palette.text_primary,
+        );
 
-                let p_leg = legend_rect.left_top() + Vec2::new(10.0, 12.0);
-                painter.line_segment([p_leg, p_leg + Vec2::new(18.0, 0.0)], active_stroke);
-                painter.text(p_leg + Vec2::new(24.0, 0.0), egui::Align2::LEFT_CENTER, "Active (To Cut)", egui::FontId::proportional(11.0), Color32::from_rgb(0, 210, 255));
+        if has_paths {
+            let legend_h = if has_weeding { 82.0 } else { 64.0 };
+            let legend_w = 178.0;
+            let legend_rect = match self.canvas_origin_corner {
+                CanvasOriginCorner::BottomLeft => egui::Rect::from_min_size(
+                    canvas_rect.right_bottom() - Vec2::new(legend_w + 14.0, legend_h + 32.0),
+                    Vec2::new(legend_w, legend_h),
+                ),
+                CanvasOriginCorner::BottomRight => egui::Rect::from_min_size(
+                    canvas_rect.left_bottom() + Vec2::new(14.0, -(legend_h + 32.0)),
+                    Vec2::new(legend_w, legend_h),
+                ),
+                CanvasOriginCorner::TopLeft => egui::Rect::from_min_size(
+                    canvas_rect.right_bottom() - Vec2::new(legend_w + 14.0, legend_h + 14.0),
+                    Vec2::new(legend_w, legend_h),
+                ),
+            };
+            painter.rect(
+                legend_rect,
+                egui::CornerRadius::same(7),
+                palette.hud_bg,
+                Stroke::new(1.0_f32, palette.hud_border),
+                egui::StrokeKind::Outside,
+            );
 
-                let p_leg2 = p_leg + Vec2::new(0.0, 18.0);
-                painter.line_segment([p_leg2, p_leg2 + Vec2::new(18.0, 0.0)], inactive_stroke);
-                painter.text(p_leg2 + Vec2::new(24.0, 0.0), egui::Align2::LEFT_CENTER, "Inactive (Excluded)", egui::FontId::proportional(11.0), Color32::from_rgb(140, 150, 170));
+            let mut row_y = legend_rect.min.y + 13.0;
+            let row_x = legend_rect.min.x + 10.0;
 
-                let p_leg3 = p_leg2 + Vec2::new(0.0, 18.0);
-                painter.circle_filled(p_leg3 + Vec2::new(9.0, 0.0), 3.5, Color32::from_rgb(239, 68, 68));
-                painter.text(p_leg3 + Vec2::new(24.0, 0.0), egui::Align2::LEFT_CENTER, "Plotter Origin (0,0)", egui::FontId::proportional(11.0), Color32::WHITE);
-            } else {
+            painter.line_segment([Pos2::new(row_x, row_y), Pos2::new(row_x + 18.0, row_y)], active_stroke);
+            painter.text(
+                Pos2::new(row_x + 24.0, row_y),
+                egui::Align2::LEFT_CENTER,
+                "Active (To Cut)",
+                egui::FontId::proportional(11.0),
+                palette.path_active,
+            );
+            row_y += 18.0;
+
+            painter.line_segment([Pos2::new(row_x, row_y), Pos2::new(row_x + 18.0, row_y)], inactive_stroke);
+            painter.text(
+                Pos2::new(row_x + 24.0, row_y),
+                egui::Align2::LEFT_CENTER,
+                "Inactive (Excluded)",
+                egui::FontId::proportional(11.0),
+                palette.text_secondary,
+            );
+            row_y += 18.0;
+
+            if has_weeding {
+                painter.line_segment([Pos2::new(row_x, row_y), Pos2::new(row_x + 18.0, row_y)], box_stroke);
                 painter.text(
-                    canvas_rect.center(),
-                    egui::Align2::CENTER_CENTER,
-                    "No SVG files loaded. Click 'Browse / Add Files...' or drop SVGs here.",
-                    egui::FontId::proportional(16.0),
-                    Color32::from_rgb(80, 85, 105),
+                    Pos2::new(row_x + 24.0, row_y),
+                    egui::Align2::LEFT_CENTER,
+                    "Weeding Border",
+                    egui::FontId::proportional(11.0),
+                    palette.weeding_box,
                 );
+                row_y += 18.0;
             }
 
-            // Metric CAD Edge Rulers (Origin-Synchronized)
-            if self.show_rulers {
-                let ruler_th_h = 20.0_f32;
-                let ruler_th_w = 26.0_f32;
+            painter.circle_filled(Pos2::new(row_x + 9.0, row_y), 3.5, palette.origin_color);
+            painter.text(
+                Pos2::new(row_x + 24.0, row_y),
+                egui::Align2::LEFT_CENTER,
+                "Plotter Origin (0,0)",
+                egui::FontId::proportional(11.0),
+                palette.text_primary,
+            );
+        }
+    }
 
-                // Match ruler edges directly with the active origin corner
-                let (h_ruler_rect, v_ruler_rect, corner_rect) = match origin_corner {
-                    CanvasOriginCorner::BottomLeft => {
-                        let h = egui::Rect::from_min_max(
-                            Pos2::new(canvas_rect.min.x + ruler_th_w, canvas_rect.max.y - ruler_th_h),
-                            canvas_rect.max,
-                        );
-                        let v = egui::Rect::from_min_max(
-                            Pos2::new(canvas_rect.min.x, canvas_rect.min.y),
-                            Pos2::new(canvas_rect.min.x + ruler_th_w, canvas_rect.max.y - ruler_th_h),
-                        );
-                        let c = egui::Rect::from_min_max(
-                            Pos2::new(canvas_rect.min.x, canvas_rect.max.y - ruler_th_h),
-                            Pos2::new(canvas_rect.min.x + ruler_th_w, canvas_rect.max.y),
-                        );
-                        (h, v, c)
-                    }
-                    CanvasOriginCorner::BottomRight => {
-                        let h = egui::Rect::from_min_max(
-                            Pos2::new(canvas_rect.min.x, canvas_rect.max.y - ruler_th_h),
-                            Pos2::new(canvas_rect.max.x - ruler_th_w, canvas_rect.max.y),
-                        );
-                        let v = egui::Rect::from_min_max(
-                            Pos2::new(canvas_rect.max.x - ruler_th_w, canvas_rect.min.y),
-                            Pos2::new(canvas_rect.max.x, canvas_rect.max.y - ruler_th_h),
-                        );
-                        let c = egui::Rect::from_min_max(
-                            Pos2::new(canvas_rect.max.x - ruler_th_w, canvas_rect.max.y - ruler_th_h),
-                            canvas_rect.max,
-                        );
-                        (h, v, c)
-                    }
-                    CanvasOriginCorner::TopLeft => {
-                        let h = egui::Rect::from_min_max(
-                            Pos2::new(canvas_rect.min.x + ruler_th_w, canvas_rect.min.y),
-                            Pos2::new(canvas_rect.max.x, canvas_rect.min.y + ruler_th_h),
-                        );
-                        let v = egui::Rect::from_min_max(
-                            Pos2::new(canvas_rect.min.x, canvas_rect.min.y + ruler_th_h),
-                            Pos2::new(canvas_rect.min.x + ruler_th_w, canvas_rect.max.y),
-                        );
-                        let c = egui::Rect::from_min_max(
-                            canvas_rect.min,
-                            Pos2::new(canvas_rect.min.x + ruler_th_w, canvas_rect.min.y + ruler_th_h),
-                        );
-                        (h, v, c)
-                    }
-                };
+    fn render_canvas_rulers(
+        &self,
+        ctx: &egui::Context,
+        painter: &egui::Painter,
+        canvas_rect: egui::Rect,
+        origin: Pos2,
+        effective_zoom: f32,
+        palette: &ThemePalette,
+    ) {
+        let origin_corner = self.canvas_origin_corner;
+        let ruler_th_h = 20.0_f32;
+        let ruler_th_w = 26.0_f32;
 
-                // Ruler background strips
-                let ruler_bg = Color32::from_rgb(22, 24, 32);
-                let ruler_border = Stroke::new(1.0_f32, Color32::from_rgb(45, 50, 68));
-                painter.rect_filled(h_ruler_rect, 0.0, ruler_bg);
-                match origin_corner {
-                    CanvasOriginCorner::BottomLeft | CanvasOriginCorner::BottomRight => {
-                        painter.line_segment([h_ruler_rect.left_top(), h_ruler_rect.right_top()], ruler_border);
-                    }
-                    CanvasOriginCorner::TopLeft => {
-                        painter.line_segment([h_ruler_rect.left_bottom(), h_ruler_rect.right_bottom()], ruler_border);
-                    }
-                }
+        let (h_ruler_rect, v_ruler_rect, corner_rect) = match origin_corner {
+            CanvasOriginCorner::BottomLeft => (
+                egui::Rect::from_min_max(
+                    Pos2::new(canvas_rect.min.x + ruler_th_w, canvas_rect.max.y - ruler_th_h),
+                    canvas_rect.max,
+                ),
+                egui::Rect::from_min_max(
+                    canvas_rect.min,
+                    Pos2::new(canvas_rect.min.x + ruler_th_w, canvas_rect.max.y - ruler_th_h),
+                ),
+                egui::Rect::from_min_max(
+                    Pos2::new(canvas_rect.min.x, canvas_rect.max.y - ruler_th_h),
+                    Pos2::new(canvas_rect.min.x + ruler_th_w, canvas_rect.max.y),
+                ),
+            ),
+            CanvasOriginCorner::BottomRight => (
+                egui::Rect::from_min_max(
+                    Pos2::new(canvas_rect.min.x, canvas_rect.max.y - ruler_th_h),
+                    Pos2::new(canvas_rect.max.x - ruler_th_w, canvas_rect.max.y),
+                ),
+                egui::Rect::from_min_max(
+                    Pos2::new(canvas_rect.max.x - ruler_th_w, canvas_rect.min.y),
+                    Pos2::new(canvas_rect.max.x, canvas_rect.max.y - ruler_th_h),
+                ),
+                egui::Rect::from_min_max(
+                    Pos2::new(canvas_rect.max.x - ruler_th_w, canvas_rect.max.y - ruler_th_h),
+                    canvas_rect.max,
+                ),
+            ),
+            CanvasOriginCorner::TopLeft => (
+                egui::Rect::from_min_max(
+                    Pos2::new(canvas_rect.min.x + ruler_th_w, canvas_rect.min.y),
+                    Pos2::new(canvas_rect.max.x, canvas_rect.min.y + ruler_th_h),
+                ),
+                egui::Rect::from_min_max(
+                    Pos2::new(canvas_rect.min.x, canvas_rect.min.y + ruler_th_h),
+                    Pos2::new(canvas_rect.min.x + ruler_th_w, canvas_rect.max.y),
+                ),
+                egui::Rect::from_min_max(
+                    canvas_rect.min,
+                    Pos2::new(canvas_rect.min.x + ruler_th_w, canvas_rect.min.y + ruler_th_h),
+                ),
+            ),
+        };
 
-                painter.rect_filled(v_ruler_rect, 0.0, ruler_bg);
-                match origin_corner {
-                    CanvasOriginCorner::BottomLeft | CanvasOriginCorner::TopLeft => {
-                        painter.line_segment([v_ruler_rect.right_top(), v_ruler_rect.right_bottom()], ruler_border);
-                    }
-                    CanvasOriginCorner::BottomRight => {
-                        painter.line_segment([v_ruler_rect.left_top(), v_ruler_rect.left_bottom()], ruler_border);
-                    }
-                }
+        let ruler_border = Stroke::new(1.0_f32, palette.ruler_border);
+        painter.rect_filled(h_ruler_rect, 0.0, palette.ruler_bg);
+        match origin_corner {
+            CanvasOriginCorner::BottomLeft | CanvasOriginCorner::BottomRight => {
+                painter.line_segment([h_ruler_rect.left_top(), h_ruler_rect.right_top()], ruler_border);
+            }
+            CanvasOriginCorner::TopLeft => {
+                painter.line_segment([h_ruler_rect.left_bottom(), h_ruler_rect.right_bottom()], ruler_border);
+            }
+        }
 
-                // Corner junction badge
-                painter.rect_filled(corner_rect, 0.0, Color32::from_rgb(28, 31, 42));
-                match origin_corner {
-                    CanvasOriginCorner::BottomLeft => {
-                        painter.line_segment([corner_rect.left_top(), corner_rect.right_top()], ruler_border);
-                        painter.line_segment([corner_rect.right_top(), corner_rect.right_bottom()], ruler_border);
-                    }
-                    CanvasOriginCorner::BottomRight => {
-                        painter.line_segment([corner_rect.left_top(), corner_rect.right_top()], ruler_border);
-                        painter.line_segment([corner_rect.left_top(), corner_rect.left_bottom()], ruler_border);
-                    }
-                    CanvasOriginCorner::TopLeft => {
-                        painter.line_segment([corner_rect.left_bottom(), corner_rect.right_bottom()], ruler_border);
-                        painter.line_segment([corner_rect.right_top(), corner_rect.right_bottom()], ruler_border);
-                    }
-                }
-                painter.text(
-                    corner_rect.center(),
-                    egui::Align2::CENTER_CENTER,
-                    "mm",
-                    egui::FontId::monospace(10.0),
-                    Color32::from_rgb(0, 200, 255),
-                );
+        painter.rect_filled(v_ruler_rect, 0.0, palette.ruler_bg);
+        match origin_corner {
+            CanvasOriginCorner::BottomLeft | CanvasOriginCorner::TopLeft => {
+                painter.line_segment([v_ruler_rect.right_top(), v_ruler_rect.right_bottom()], ruler_border);
+            }
+            CanvasOriginCorner::BottomRight => {
+                painter.line_segment([v_ruler_rect.left_top(), v_ruler_rect.left_bottom()], ruler_border);
+            }
+        }
 
-                // Zero-alignment dashed guides linking ruler 0 ticks directly to Plotter Origin (0,0) marker
-                let zero_guide_stroke = Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(239, 68, 68, 140));
-                if canvas_rect.x_range().contains(origin.x) {
-                    let (y0, y1) = match origin_corner {
-                        CanvasOriginCorner::BottomLeft | CanvasOriginCorner::BottomRight => (origin.y, h_ruler_rect.min.y),
-                        CanvasOriginCorner::TopLeft => (h_ruler_rect.max.y, origin.y),
+        painter.rect_filled(corner_rect, 0.0, palette.ruler_corner_bg);
+        match origin_corner {
+            CanvasOriginCorner::BottomLeft => {
+                painter.line_segment([corner_rect.left_top(), corner_rect.right_top()], ruler_border);
+                painter.line_segment([corner_rect.right_top(), corner_rect.right_bottom()], ruler_border);
+            }
+            CanvasOriginCorner::BottomRight => {
+                painter.line_segment([corner_rect.left_top(), corner_rect.right_top()], ruler_border);
+                painter.line_segment([corner_rect.left_top(), corner_rect.left_bottom()], ruler_border);
+            }
+            CanvasOriginCorner::TopLeft => {
+                painter.line_segment([corner_rect.left_bottom(), corner_rect.right_bottom()], ruler_border);
+                painter.line_segment([corner_rect.right_top(), corner_rect.right_bottom()], ruler_border);
+            }
+        }
+        painter.text(
+            corner_rect.center(),
+            egui::Align2::CENTER_CENTER,
+            "mm",
+            egui::FontId::monospace(10.0),
+            palette.accent,
+        );
+
+        let zero_guide_stroke = Stroke::new(
+            1.0_f32,
+            Color32::from_rgba_unmultiplied(palette.origin_color.r(), palette.origin_color.g(), palette.origin_color.b(), 140),
+        );
+        if canvas_rect.x_range().contains(origin.x) {
+            let (y0, y1) = match origin_corner {
+                CanvasOriginCorner::BottomLeft | CanvasOriginCorner::BottomRight => (origin.y, h_ruler_rect.min.y),
+                CanvasOriginCorner::TopLeft => (h_ruler_rect.max.y, origin.y),
+            };
+            if (y1 - y0).abs() > 3.0 {
+                painter.line_segment([Pos2::new(origin.x, y0), Pos2::new(origin.x, y1)], zero_guide_stroke);
+            }
+        }
+        if canvas_rect.y_range().contains(origin.y) {
+            let (x0, x1) = match origin_corner {
+                CanvasOriginCorner::BottomLeft | CanvasOriginCorner::TopLeft => (v_ruler_rect.max.x, origin.x),
+                CanvasOriginCorner::BottomRight => (origin.x, v_ruler_rect.min.x),
+            };
+            if (x1 - x0).abs() > 3.0 {
+                painter.line_segment([Pos2::new(x0, origin.y), Pos2::new(x1, origin.y)], zero_guide_stroke);
+            }
+        }
+
+        let (step_major, step_mid, step_minor) = if effective_zoom > 4.0 {
+            (10.0_f64, 5.0_f64, 1.0_f64)
+        } else if effective_zoom > 1.8 {
+            (20.0_f64, 10.0_f64, 2.0_f64)
+        } else if effective_zoom > 0.8 {
+            (50.0_f64, 25.0_f64, 5.0_f64)
+        } else if effective_zoom > 0.35 {
+            (100.0_f64, 50.0_f64, 10.0_f64)
+        } else {
+            (200.0_f64, 100.0_f64, 20.0_f64)
+        };
+
+        // 1. Horizontal Ruler Graduations
+        if effective_zoom > 0.001 && h_ruler_rect.width() > 10.0 {
+            let h_raw_a = match origin_corner {
+                CanvasOriginCorner::BottomLeft | CanvasOriginCorner::TopLeft => ((h_ruler_rect.min.x - origin.x) / effective_zoom) as f64,
+                CanvasOriginCorner::BottomRight => ((origin.x - h_ruler_rect.max.x) / effective_zoom) as f64,
+            };
+            let h_raw_b = match origin_corner {
+                CanvasOriginCorner::BottomLeft | CanvasOriginCorner::TopLeft => ((h_ruler_rect.max.x - origin.x) / effective_zoom) as f64,
+                CanvasOriginCorner::BottomRight => ((origin.x - h_ruler_rect.min.x) / effective_zoom) as f64,
+            };
+            if h_raw_a.is_finite() && h_raw_b.is_finite() {
+                let (h_min_mm, h_max_mm) = if h_raw_a < h_raw_b { (h_raw_a, h_raw_b) } else { (h_raw_b, h_raw_a) };
+                let span = (h_max_mm - h_min_mm).max(1.0);
+                let eff_step = if span / step_minor > 150.0 { step_major } else { step_minor };
+                let h_start_idx = (h_min_mm / eff_step).floor() as i32;
+                let h_end_idx = (h_max_mm / eff_step).ceil() as i32;
+                let clamped_end = h_end_idx.min(h_start_idx.saturating_add(200));
+
+                for idx in h_start_idx..=clamped_end {
+                    let val_mm = (idx as f64) * eff_step;
+                    let screen_x = match origin_corner {
+                        CanvasOriginCorner::BottomLeft | CanvasOriginCorner::TopLeft => origin.x + (val_mm as f32 * effective_zoom),
+                        CanvasOriginCorner::BottomRight => origin.x - (val_mm as f32 * effective_zoom),
                     };
-                    if (y1 - y0).abs() > 3.0 {
-                        painter.line_segment([Pos2::new(origin.x, y0), Pos2::new(origin.x, y1)], zero_guide_stroke);
-                    }
-                }
-                if canvas_rect.y_range().contains(origin.y) {
-                    let (x0, x1) = match origin_corner {
-                        CanvasOriginCorner::BottomLeft => (v_ruler_rect.max.x, origin.x),
-                        CanvasOriginCorner::BottomRight => (origin.x, v_ruler_rect.min.x),
-                        CanvasOriginCorner::TopLeft => (v_ruler_rect.max.x, origin.x),
-                    };
-                    if (x1 - x0).abs() > 3.0 {
-                        painter.line_segment([Pos2::new(x0, origin.y), Pos2::new(x1, origin.y)], zero_guide_stroke);
-                    }
-                }
 
-                // Adaptive step sizing based on zoom
-                let (step_major, step_mid, step_minor) = if effective_zoom > 4.0 {
-                    (10.0_f64, 5.0_f64, 1.0_f64)
-                } else if effective_zoom > 1.8 {
-                    (20.0_f64, 10.0_f64, 2.0_f64)
-                } else if effective_zoom > 0.8 {
-                    (50.0_f64, 25.0_f64, 5.0_f64)
-                } else if effective_zoom > 0.35 {
-                    (100.0_f64, 50.0_f64, 10.0_f64)
-                } else {
-                    (200.0_f64, 100.0_f64, 20.0_f64)
-                };
+                    if screen_x >= h_ruler_rect.min.x && screen_x <= h_ruler_rect.max.x {
+                        let is_major = (val_mm.round() as i64).rem_euclid(step_major as i64) == 0;
+                        let is_mid = !is_major && (val_mm.round() as i64).rem_euclid(step_mid as i64) == 0;
 
-                // 1. Horizontal Ruler Graduations (Width / Carriage)
-                if effective_zoom > 0.001 && h_ruler_rect.width() > 10.0 {
-                    let h_raw_a = match origin_corner {
-                        CanvasOriginCorner::BottomLeft | CanvasOriginCorner::TopLeft => ((h_ruler_rect.min.x - origin.x) / effective_zoom) as f64,
-                        CanvasOriginCorner::BottomRight => ((origin.x - h_ruler_rect.max.x) / effective_zoom) as f64,
-                    };
-                    let h_raw_b = match origin_corner {
-                        CanvasOriginCorner::BottomLeft | CanvasOriginCorner::TopLeft => ((h_ruler_rect.max.x - origin.x) / effective_zoom) as f64,
-                        CanvasOriginCorner::BottomRight => ((origin.x - h_ruler_rect.min.x) / effective_zoom) as f64,
-                    };
-                    if h_raw_a.is_finite() && h_raw_b.is_finite() {
-                        let (h_min_mm, h_max_mm) = if h_raw_a < h_raw_b { (h_raw_a, h_raw_b) } else { (h_raw_b, h_raw_a) };
-                        let span = (h_max_mm - h_min_mm).max(1.0);
-                        let eff_step = if span / step_minor > 150.0 { step_major } else { step_minor };
-                        let h_start_idx = (h_min_mm / eff_step).floor() as i32;
-                        let h_end_idx = (h_max_mm / eff_step).ceil() as i32;
-                        let clamped_end = h_end_idx.min(h_start_idx.saturating_add(200));
-
-                        for idx in h_start_idx..=clamped_end {
-                            let val_mm = (idx as f64) * eff_step;
-                            let screen_x = match origin_corner {
-                                CanvasOriginCorner::BottomLeft | CanvasOriginCorner::TopLeft => origin.x + (val_mm as f32 * effective_zoom),
-                                CanvasOriginCorner::BottomRight => origin.x - (val_mm as f32 * effective_zoom),
-                            };
-
-                            if screen_x >= h_ruler_rect.min.x && screen_x <= h_ruler_rect.max.x {
-                                let is_major = (val_mm.round() as i64).rem_euclid(step_major as i64) == 0;
-                                let is_mid = !is_major && (val_mm.round() as i64).rem_euclid(step_mid as i64) == 0;
-
-                                let (tick_len, stroke) = if is_major {
-                                    (10.0_f32, Stroke::new(1.0_f32, Color32::from_rgb(170, 185, 210)))
-                                } else if is_mid {
-                                    (6.0_f32, Stroke::new(0.8_f32, Color32::from_rgb(110, 120, 145)))
-                                } else {
-                                    (3.5_f32, Stroke::new(0.6_f32, Color32::from_rgb(70, 78, 98)))
-                                };
-
-                                let (p_base, p_tip) = match origin_corner {
-                                    CanvasOriginCorner::BottomLeft | CanvasOriginCorner::BottomRight => (
-                                        Pos2::new(screen_x, h_ruler_rect.min.y),
-                                        Pos2::new(screen_x, h_ruler_rect.min.y + tick_len),
-                                    ),
-                                    CanvasOriginCorner::TopLeft => (
-                                        Pos2::new(screen_x, h_ruler_rect.max.y),
-                                        Pos2::new(screen_x, h_ruler_rect.max.y - tick_len),
-                                    ),
-                                };
-                                painter.line_segment([p_base, p_tip], stroke);
-
-                                if is_major {
-                                    let label = format!("{:.0}", val_mm);
-                                    let (label_pos, align) = match origin_corner {
-                                        CanvasOriginCorner::BottomLeft => (
-                                            Pos2::new(screen_x + 2.0, h_ruler_rect.max.y - 2.0),
-                                            egui::Align2::LEFT_BOTTOM,
-                                        ),
-                                        CanvasOriginCorner::BottomRight => (
-                                            Pos2::new(screen_x - 2.0, h_ruler_rect.max.y - 2.0),
-                                            egui::Align2::RIGHT_BOTTOM,
-                                        ),
-                                        CanvasOriginCorner::TopLeft => (
-                                            Pos2::new(screen_x + 2.0, h_ruler_rect.min.y + 2.0),
-                                            egui::Align2::LEFT_TOP,
-                                        ),
-                                    };
-                                    painter.text(
-                                        label_pos,
-                                        align,
-                                        label,
-                                        egui::FontId::monospace(9.0),
-                                        if val_mm.abs() < 0.001 {
-                                             Color32::from_rgb(239, 68, 68)
-                                        } else {
-                                            Color32::from_rgb(170, 185, 210)
-                                        },
-                                    );
-                                }
-                            }
-                        }
-                    }
-                }
-
-                // 2. Vertical Ruler Graduations (Length / Feed)
-                if effective_zoom > 0.001 && v_ruler_rect.height() > 10.0 {
-                    let v_raw_a = match origin_corner {
-                        CanvasOriginCorner::BottomLeft | CanvasOriginCorner::BottomRight => ((origin.y - v_ruler_rect.max.y) / effective_zoom) as f64,
-                        CanvasOriginCorner::TopLeft => ((v_ruler_rect.min.y - origin.y) / effective_zoom) as f64,
-                    };
-                    let v_raw_b = match origin_corner {
-                        CanvasOriginCorner::BottomLeft | CanvasOriginCorner::BottomRight => ((origin.y - v_ruler_rect.min.y) / effective_zoom) as f64,
-                        CanvasOriginCorner::TopLeft => ((v_ruler_rect.max.y - origin.y) / effective_zoom) as f64,
-                    };
-                    if v_raw_a.is_finite() && v_raw_b.is_finite() {
-                        let (v_min_mm, v_max_mm) = if v_raw_a < v_raw_b { (v_raw_a, v_raw_b) } else { (v_raw_b, v_raw_a) };
-                        let span = (v_max_mm - v_min_mm).max(1.0);
-                        let eff_step = if span / step_minor > 150.0 { step_major } else { step_minor };
-                        let v_start_idx = (v_min_mm / eff_step).floor() as i32;
-                        let v_end_idx = (v_max_mm / eff_step).ceil() as i32;
-                        let clamped_end = v_end_idx.min(v_start_idx.saturating_add(200));
-
-                        for idx in v_start_idx..=clamped_end {
-                            let val_mm = (idx as f64) * eff_step;
-                            let screen_y = match origin_corner {
-                                CanvasOriginCorner::BottomLeft | CanvasOriginCorner::BottomRight => origin.y - (val_mm as f32 * effective_zoom),
-                                CanvasOriginCorner::TopLeft => origin.y + (val_mm as f32 * effective_zoom),
-                            };
-
-                            if screen_y >= v_ruler_rect.min.y && screen_y <= v_ruler_rect.max.y {
-                                let is_major = (val_mm.round() as i64).rem_euclid(step_major as i64) == 0;
-                                let is_mid = !is_major && (val_mm.round() as i64).rem_euclid(step_mid as i64) == 0;
-
-                                let (tick_len, stroke) = if is_major {
-                                    (10.0_f32, Stroke::new(1.0_f32, Color32::from_rgb(170, 185, 210)))
-                                } else if is_mid {
-                                    (6.0_f32, Stroke::new(0.8_f32, Color32::from_rgb(110, 120, 145)))
-                                } else {
-                                    (3.5_f32, Stroke::new(0.6_f32, Color32::from_rgb(70, 78, 98)))
-                                };
-
-                                let (p_base, p_tip) = match origin_corner {
-                                    CanvasOriginCorner::BottomLeft | CanvasOriginCorner::TopLeft => (
-                                        Pos2::new(v_ruler_rect.max.x, screen_y),
-                                        Pos2::new(v_ruler_rect.max.x - tick_len, screen_y),
-                                    ),
-                                    CanvasOriginCorner::BottomRight => (
-                                        Pos2::new(v_ruler_rect.min.x, screen_y),
-                                        Pos2::new(v_ruler_rect.min.x + tick_len, screen_y),
-                                    ),
-                                };
-                                painter.line_segment([p_base, p_tip], stroke);
-
-                                if is_major {
-                                    let label = format!("{:.0}", val_mm);
-                                    let (label_pos, align) = match origin_corner {
-                                        CanvasOriginCorner::BottomLeft | CanvasOriginCorner::TopLeft => (
-                                            Pos2::new(v_ruler_rect.min.x + 2.0, screen_y - 2.0),
-                                            egui::Align2::LEFT_BOTTOM,
-                                        ),
-                                        CanvasOriginCorner::BottomRight => (
-                                            Pos2::new(v_ruler_rect.max.x - 2.0, screen_y - 2.0),
-                                            egui::Align2::RIGHT_BOTTOM,
-                                        ),
-                                    };
-                                    painter.text(
-                                        label_pos,
-                                        align,
-                                        label,
-                                        egui::FontId::monospace(8.0),
-                                        if val_mm.abs() < 0.001 {
-                                            Color32::from_rgb(239, 68, 68)
-                                        } else {
-                                            Color32::from_rgb(170, 185, 210)
-                                        },
-                                    );
-                                }
-                            }
-                        }
-                    }
-                }
-
-                // 3. Mouse Cursor Tracking on Rulers
-                if let Some(hover_pos) = ctx.input(|i| i.pointer.hover_pos())
-                    && canvas_rect.contains(hover_pos)
-                {
-                    let cursor_x_mm = match origin_corner {
-                            CanvasOriginCorner::BottomLeft | CanvasOriginCorner::TopLeft => (hover_pos.x - origin.x) / effective_zoom,
-                            CanvasOriginCorner::BottomRight => (origin.x - hover_pos.x) / effective_zoom,
-                        };
-                        let cursor_y_mm = match origin_corner {
-                            CanvasOriginCorner::BottomLeft | CanvasOriginCorner::BottomRight => (origin.y - hover_pos.y) / effective_zoom,
-                            CanvasOriginCorner::TopLeft => (hover_pos.y - origin.y) / effective_zoom,
+                        let (tick_len, stroke) = if is_major {
+                            (10.0_f32, Stroke::new(1.0_f32, palette.ruler_tick_major))
+                        } else if is_mid {
+                            (6.0_f32, Stroke::new(0.8_f32, palette.ruler_tick_mid))
+                        } else {
+                            (3.5_f32, Stroke::new(0.6_f32, palette.ruler_tick_minor))
                         };
 
-                        // Hairline on horizontal ruler
-                        if hover_pos.x >= h_ruler_rect.min.x && hover_pos.x <= h_ruler_rect.max.x {
-                            painter.line_segment(
-                                [Pos2::new(hover_pos.x, h_ruler_rect.min.y), Pos2::new(hover_pos.x, h_ruler_rect.max.y)],
-                                Stroke::new(1.5_f32, Color32::from_rgb(0, 210, 255)),
+                        let (p_base, p_tip) = match origin_corner {
+                            CanvasOriginCorner::BottomLeft | CanvasOriginCorner::BottomRight => (
+                                Pos2::new(screen_x, h_ruler_rect.min.y),
+                                Pos2::new(screen_x, h_ruler_rect.min.y + tick_len),
+                            ),
+                            CanvasOriginCorner::TopLeft => (
+                                Pos2::new(screen_x, h_ruler_rect.max.y),
+                                Pos2::new(screen_x, h_ruler_rect.max.y - tick_len),
+                            ),
+                        };
+                        painter.line_segment([p_base, p_tip], stroke);
+
+                        if is_major {
+                            let (label_pos, align) = match origin_corner {
+                                CanvasOriginCorner::BottomLeft => (
+                                    Pos2::new(screen_x + 2.0, h_ruler_rect.max.y - 2.0),
+                                    egui::Align2::LEFT_BOTTOM,
+                                ),
+                                CanvasOriginCorner::BottomRight => (
+                                    Pos2::new(screen_x - 2.0, h_ruler_rect.max.y - 2.0),
+                                    egui::Align2::RIGHT_BOTTOM,
+                                ),
+                                CanvasOriginCorner::TopLeft => (
+                                    Pos2::new(screen_x + 2.0, h_ruler_rect.min.y + 2.0),
+                                    egui::Align2::LEFT_TOP,
+                                ),
+                            };
+                            painter.text(
+                                label_pos,
+                                align,
+                                format!("{:.0}", val_mm),
+                                egui::FontId::monospace(9.0),
+                                if val_mm.abs() < 0.001 { palette.origin_color } else { palette.ruler_text },
                             );
                         }
+                    }
+                }
+            }
+        }
 
-                        // Hairline on vertical ruler
-                        if hover_pos.y >= v_ruler_rect.min.y && hover_pos.y <= v_ruler_rect.max.y {
-                            painter.line_segment(
-                                [Pos2::new(v_ruler_rect.min.x, hover_pos.y), Pos2::new(v_ruler_rect.max.x, hover_pos.y)],
-                                Stroke::new(1.5_f32, Color32::from_rgb(34, 197, 94)),
-                            );
-                        }
+        // 2. Vertical Ruler Graduations
+        if effective_zoom > 0.001 && v_ruler_rect.height() > 10.0 {
+            let v_raw_a = match origin_corner {
+                CanvasOriginCorner::BottomLeft | CanvasOriginCorner::BottomRight => ((origin.y - v_ruler_rect.max.y) / effective_zoom) as f64,
+                CanvasOriginCorner::TopLeft => ((v_ruler_rect.min.y - origin.y) / effective_zoom) as f64,
+            };
+            let v_raw_b = match origin_corner {
+                CanvasOriginCorner::BottomLeft | CanvasOriginCorner::BottomRight => ((origin.y - v_ruler_rect.min.y) / effective_zoom) as f64,
+                CanvasOriginCorner::TopLeft => ((v_ruler_rect.max.y - origin.y) / effective_zoom) as f64,
+            };
+            if v_raw_a.is_finite() && v_raw_b.is_finite() {
+                let (v_min_mm, v_max_mm) = if v_raw_a < v_raw_b { (v_raw_a, v_raw_b) } else { (v_raw_b, v_raw_a) };
+                let span = (v_max_mm - v_min_mm).max(1.0);
+                let eff_step = if span / step_minor > 150.0 { step_major } else { step_minor };
+                let v_start_idx = (v_min_mm / eff_step).floor() as i32;
+                let v_end_idx = (v_max_mm / eff_step).ceil() as i32;
+                let clamped_end = v_end_idx.min(v_start_idx.saturating_add(200));
 
-                        // Floating cursor coordinate pill (placed in opposite corner from rulers)
-                        let pill_rect = match origin_corner {
-                            CanvasOriginCorner::BottomLeft => egui::Rect::from_min_size(
-                                Pos2::new(canvas_rect.max.x - 157.0, canvas_rect.min.y + 12.0),
-                                Vec2::new(145.0, 20.0),
+                for idx in v_start_idx..=clamped_end {
+                    let val_mm = (idx as f64) * eff_step;
+                    let screen_y = match origin_corner {
+                        CanvasOriginCorner::BottomLeft | CanvasOriginCorner::BottomRight => origin.y - (val_mm as f32 * effective_zoom),
+                        CanvasOriginCorner::TopLeft => origin.y + (val_mm as f32 * effective_zoom),
+                    };
+
+                    if screen_y >= v_ruler_rect.min.y && screen_y <= v_ruler_rect.max.y {
+                        let is_major = (val_mm.round() as i64).rem_euclid(step_major as i64) == 0;
+                        let is_mid = !is_major && (val_mm.round() as i64).rem_euclid(step_mid as i64) == 0;
+
+                        let (tick_len, stroke) = if is_major {
+                            (10.0_f32, Stroke::new(1.0_f32, palette.ruler_tick_major))
+                        } else if is_mid {
+                            (6.0_f32, Stroke::new(0.8_f32, palette.ruler_tick_mid))
+                        } else {
+                            (3.5_f32, Stroke::new(0.6_f32, palette.ruler_tick_minor))
+                        };
+
+                        let (p_base, p_tip) = match origin_corner {
+                            CanvasOriginCorner::BottomLeft | CanvasOriginCorner::TopLeft => (
+                                Pos2::new(v_ruler_rect.max.x, screen_y),
+                                Pos2::new(v_ruler_rect.max.x - tick_len, screen_y),
                             ),
-                            CanvasOriginCorner::BottomRight => egui::Rect::from_min_size(
-                                Pos2::new(canvas_rect.min.x + 12.0, canvas_rect.min.y + 12.0),
-                                Vec2::new(145.0, 20.0),
-                            ),
-                            CanvasOriginCorner::TopLeft => egui::Rect::from_min_size(
-                                Pos2::new(canvas_rect.max.x - 157.0, canvas_rect.max.y - 32.0),
-                                Vec2::new(145.0, 20.0),
+                            CanvasOriginCorner::BottomRight => (
+                                Pos2::new(v_ruler_rect.min.x, screen_y),
+                                Pos2::new(v_ruler_rect.min.x + tick_len, screen_y),
                             ),
                         };
-                        painter.rect(
-                            pill_rect,
-                            egui::CornerRadius::same(4),
-                            Color32::from_rgba_unmultiplied(16, 20, 30, 210),
-                            Stroke::new(1.0_f32, Color32::from_rgb(45, 52, 70)),
-                            egui::StrokeKind::Outside,
-                        );
-                        painter.text(
-                            pill_rect.center(),
-                            egui::Align2::CENTER_CENTER,
-                            format!("X: {:.1} mm  Y: {:.1} mm", cursor_x_mm, cursor_y_mm),
-                            egui::FontId::monospace(10.0),
-                            Color32::from_rgb(200, 225, 255),
-                        );
+                        painter.line_segment([p_base, p_tip], stroke);
+
+                        if is_major {
+                            let (label_pos, align) = match origin_corner {
+                                CanvasOriginCorner::BottomLeft | CanvasOriginCorner::TopLeft => (
+                                    Pos2::new(v_ruler_rect.min.x + 2.0, screen_y - 2.0),
+                                    egui::Align2::LEFT_BOTTOM,
+                                ),
+                                CanvasOriginCorner::BottomRight => (
+                                    Pos2::new(v_ruler_rect.max.x - 2.0, screen_y - 2.0),
+                                    egui::Align2::RIGHT_BOTTOM,
+                                ),
+                            };
+                            painter.text(
+                                label_pos,
+                                align,
+                                format!("{:.0}", val_mm),
+                                egui::FontId::monospace(8.0),
+                                if val_mm.abs() < 0.001 { palette.origin_color } else { palette.ruler_text },
+                            );
+                        }
                     }
+                }
             }
-        });
+        }
+
+        // 3. Mouse Cursor Tracking on Rulers
+        if let Some(hover_pos) = ctx.input(|i| i.pointer.hover_pos())
+            && canvas_rect.contains(hover_pos)
+        {
+            let cursor_x_mm = match origin_corner {
+                CanvasOriginCorner::BottomLeft | CanvasOriginCorner::TopLeft => (hover_pos.x - origin.x) / effective_zoom,
+                CanvasOriginCorner::BottomRight => (origin.x - hover_pos.x) / effective_zoom,
+            };
+            let cursor_y_mm = match origin_corner {
+                CanvasOriginCorner::BottomLeft | CanvasOriginCorner::BottomRight => (origin.y - hover_pos.y) / effective_zoom,
+                CanvasOriginCorner::TopLeft => (hover_pos.y - origin.y) / effective_zoom,
+            };
+
+            if hover_pos.x >= h_ruler_rect.min.x && hover_pos.x <= h_ruler_rect.max.x {
+                painter.line_segment(
+                    [Pos2::new(hover_pos.x, h_ruler_rect.min.y), Pos2::new(hover_pos.x, h_ruler_rect.max.y)],
+                    Stroke::new(1.5_f32, palette.accent),
+                );
+            }
+
+            if hover_pos.y >= v_ruler_rect.min.y && hover_pos.y <= v_ruler_rect.max.y {
+                painter.line_segment(
+                    [Pos2::new(v_ruler_rect.min.x, hover_pos.y), Pos2::new(v_ruler_rect.max.x, hover_pos.y)],
+                    Stroke::new(1.5_f32, palette.axis_y),
+                );
+            }
+
+            let pill_rect = match origin_corner {
+                CanvasOriginCorner::BottomLeft | CanvasOriginCorner::BottomRight => egui::Rect::from_min_size(
+                    Pos2::new(canvas_rect.max.x - 166.0, canvas_rect.min.y + 12.0),
+                    Vec2::new(154.0, 24.0),
+                ),
+                CanvasOriginCorner::TopLeft => egui::Rect::from_min_size(
+                    Pos2::new(canvas_rect.max.x - 166.0, canvas_rect.max.y - 36.0),
+                    Vec2::new(154.0, 24.0),
+                ),
+            };
+            painter.rect(
+                pill_rect,
+                egui::CornerRadius::same(6),
+                palette.hud_bg,
+                Stroke::new(1.0_f32, palette.hud_border),
+                egui::StrokeKind::Outside,
+            );
+            painter.text(
+                pill_rect.center(),
+                egui::Align2::CENTER_CENTER,
+                format!("X: {:>5.1}  Y: {:>5.1} mm", cursor_x_mm, cursor_y_mm),
+                egui::FontId::monospace(10.0),
+                palette.text_primary,
+            );
+        }
     }
 }
 
@@ -3157,34 +4983,41 @@ pub mod icons {
     pub const ARROW_LEFT: &str = "\u{e058}";
     pub const ARROW_RIGHT: &str = "\u{e06c}";
     pub const ARROW_UP: &str = "\u{e08e}";
+    pub const ARROWS_IN: &str = "\u{e0a0}";
     pub const ARROWS_OUT: &str = "\u{e0a2}";
     pub const CARET_DOWN: &str = "\u{e136}";
     pub const CARET_RIGHT: &str = "\u{e13a}";
+    pub const CHECK: &str = "\u{e182}";
     pub const COMPASS: &str = "\u{e1c8}";
     pub const CROSSHAIR: &str = "\u{e1d6}";
     pub const EYE: &str = "\u{e220}";
     pub const FILE_SVG: &str = "\u{ed08}";
     pub const FOLDER_OPEN: &str = "\u{e256}";
     pub const GEAR: &str = "\u{e270}";
+    pub const GRID_FOUR: &str = "\u{e28a}";
     pub const HOUSE: &str = "\u{e2c2}";
     pub const LOCK: &str = "\u{e2fa}";
     pub const LOCK_OPEN: &str = "\u{e306}";
     pub const MAGNIFYING_GLASS_MINUS: &str = "\u{e30e}";
     pub const MAGNIFYING_GLASS_PLUS: &str = "\u{e310}";
+    pub const MOON: &str = "\u{e330}";
     pub const PLAY: &str = "\u{e3d0}";
     pub const PLUG: &str = "\u{e946}";
     pub const RULER: &str = "\u{e6b8}";
     pub const SCISSORS: &str = "\u{eae0}";
     pub const SLIDERS: &str = "\u{e432}";
     pub const SQUARE: &str = "\u{e45e}";
+    pub const STACK: &str = "\u{e466}";
     pub const STOP: &str = "\u{e46c}";
+    pub const SUN: &str = "\u{e472}";
     pub const TARGET: &str = "\u{e47c}";
     pub const TERMINAL_WINDOW: &str = "\u{eae8}";
     pub const TRASH: &str = "\u{e4a6}";
+    pub const WARNING: &str = "\u{e4e0}";
     pub const X: &str = "\u{e4f6}";
 }
 
-fn setup_custom_theme(ctx: &egui::Context) {
+fn install_fonts(ctx: &egui::Context) {
     let mut fonts = egui::FontDefinitions::default();
     fonts.font_data.insert(
         "Phosphor".to_owned(),
@@ -3203,66 +5036,284 @@ fn setup_custom_theme(ctx: &egui::Context) {
         .or_default()
         .push("Phosphor".to_owned());
     ctx.set_fonts(fonts);
+}
 
-    let mut visuals = egui::Visuals::dark();
-    visuals.panel_fill = Color32::from_rgb(18, 20, 26);
-    visuals.window_fill = Color32::from_rgb(22, 24, 32);
-    visuals.extreme_bg_color = Color32::from_rgb(13, 14, 18);
+fn setup_custom_theme(ctx: &egui::Context, brightness: Brightness, accent: Accent) {
+    let palette = ThemePalette::from(brightness, accent);
+    let mut visuals = if palette.dark {
+        egui::Visuals::dark()
+    } else {
+        egui::Visuals::light()
+    };
+
+    visuals.panel_fill = palette.panel_bg;
+    visuals.window_fill = palette.window_bg;
+    visuals.extreme_bg_color = palette.sub_surface_bg;
+    visuals.faint_bg_color = palette.card_bg;
+    visuals.override_text_color = Some(palette.text_primary);
+    visuals.selection.bg_fill = palette.accent;
+    visuals.selection.stroke = Stroke::new(1.0_f32, palette.on_accent);
 
     let radius = egui::CornerRadius::same(6);
 
     // Noninteractive
-    visuals.widgets.noninteractive.bg_fill = Color32::from_rgb(26, 29, 38);
-    visuals.widgets.noninteractive.fg_stroke = Stroke::new(1.0_f32, Color32::from_rgb(180, 188, 205));
-    visuals.widgets.noninteractive.bg_stroke = Stroke::new(1.0_f32, Color32::from_rgb(38, 42, 56));
+    visuals.widgets.noninteractive.bg_fill = palette.card_bg;
+    visuals.widgets.noninteractive.fg_stroke = Stroke::new(1.0_f32, palette.text_secondary);
+    visuals.widgets.noninteractive.bg_stroke = Stroke::new(1.0_f32, palette.divider);
     visuals.widgets.noninteractive.corner_radius = radius;
 
     // Inactive
-    visuals.widgets.inactive.bg_fill = Color32::from_rgb(30, 34, 46);
-    visuals.widgets.inactive.fg_stroke = Stroke::new(1.0_f32, Color32::from_rgb(220, 226, 238));
-    visuals.widgets.inactive.bg_stroke = Stroke::new(1.0_f32, Color32::from_rgb(46, 52, 70));
+    visuals.widgets.inactive.bg_fill = if palette.dark {
+        Color32::from_rgb(38, 43, 58)
+    } else {
+        Color32::from_rgb(232, 237, 246)
+    };
+    visuals.widgets.inactive.fg_stroke = Stroke::new(1.0_f32, palette.text_primary);
+    visuals.widgets.inactive.bg_stroke = Stroke::new(1.0_f32, palette.card_stroke);
     visuals.widgets.inactive.corner_radius = radius;
 
     // Hovered
-    visuals.widgets.hovered.bg_fill = Color32::from_rgb(42, 48, 66);
-    visuals.widgets.hovered.fg_stroke = Stroke::new(1.2_f32, Color32::WHITE);
-    visuals.widgets.hovered.bg_stroke = Stroke::new(1.2_f32, Color32::from_rgb(0, 180, 240));
+    visuals.widgets.hovered.bg_fill = if palette.dark {
+        Color32::from_rgb(48, 55, 74)
+    } else {
+        Color32::from_rgb(218, 226, 239)
+    };
+    visuals.widgets.hovered.fg_stroke = Stroke::new(1.2_f32, palette.text_primary);
+    visuals.widgets.hovered.bg_stroke = Stroke::new(1.2_f32, palette.accent);
     visuals.widgets.hovered.corner_radius = radius;
 
     // Active
-    visuals.widgets.active.bg_fill = Color32::from_rgb(0, 140, 200);
-    visuals.widgets.active.fg_stroke = Stroke::new(1.5_f32, Color32::WHITE);
-    visuals.widgets.active.bg_stroke = Stroke::new(1.5_f32, Color32::from_rgb(0, 210, 255));
+    visuals.widgets.active.bg_fill = palette.accent;
+    visuals.widgets.active.fg_stroke = Stroke::new(1.5_f32, palette.on_accent);
+    visuals.widgets.active.bg_stroke = Stroke::new(1.5_f32, palette.accent);
     visuals.widgets.active.corner_radius = radius;
 
     // Open
-    visuals.widgets.open.bg_fill = Color32::from_rgb(34, 38, 52);
+    visuals.widgets.open.bg_fill = if palette.dark {
+        Color32::from_rgb(42, 48, 65)
+    } else {
+        Color32::from_rgb(224, 231, 242)
+    };
+    visuals.widgets.open.fg_stroke = Stroke::new(1.0_f32, palette.text_primary);
     visuals.widgets.open.corner_radius = radius;
 
     ctx.set_visuals(visuals);
 
     let mut style = (*ctx.style()).clone();
-    style.spacing.item_spacing = Vec2::new(8.0, 6.0);
+    style.spacing.item_spacing = Vec2::new(7.0, 5.0);
     style.spacing.button_padding = Vec2::new(10.0, 5.0);
     ctx.set_style(style);
 }
 
+/// Create the GUI app, with eguidev runtime attached when the feature is enabled.
+#[cfg(feature = "eguidev")]
+fn create_app(ctx: &egui::Context) -> Box<dyn eframe::App> {
+    let devmcp = eguidev_runtime::attach(DevMcp::new());
+    let app = RedsailGuiApp::new(devmcp);
+    let _ = app.repaint_ctx.set(ctx.clone());
+    Box::new(app)
+}
+
+/// Create the GUI app without eguidev (default build).
+#[cfg(not(feature = "eguidev"))]
+fn create_app(ctx: &egui::Context) -> Box<dyn eframe::App> {
+    let app = RedsailGuiApp::default();
+    let _ = app.repaint_ctx.set(ctx.clone());
+    Box::new(app)
+}
+
 pub fn run_gui() -> Result<(), eframe::Error> {
     let options = eframe::NativeOptions {
+        // Wayland compositors stop sending frame callbacks to hidden/off-workspace
+        // windows; SwapInterval::Wait causes eglSwapBuffers to block and trigger ANR.
+        vsync: false,
         viewport: egui::ViewportBuilder::default()
-            .with_inner_size([1280.0, 800.0])
-            .with_min_inner_size([960.0, 600.0])
+            .with_inner_size([1240.0, 780.0])
+            .with_min_inner_size([760.0, 520.0])
             .with_title("Plotter - Vinyl Cutter Controller")
-            .with_app_id("redsail-cutter"),
+            .with_app_id("redsail-cutter")
+            .with_resizable(true),
         ..Default::default()
     };
 
     eframe::run_native(
         "redsail-cutter",
         options,
-        Box::new(|cc| {
-            setup_custom_theme(&cc.egui_ctx);
-            Ok(Box::new(RedsailGuiApp::default()))
+        Box::new(move |cc| {
+            install_fonts(&cc.egui_ctx);
+            setup_custom_theme(&cc.egui_ctx, Brightness::default(), Accent::default());
+
+            let app: Box<dyn eframe::App> = create_app(&cc.egui_ctx);
+            Ok(app)
         }),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn contrast_ratio(a: Color32, b: Color32) -> f32 {
+        let la = relative_luminance(a);
+        let lb = relative_luminance(b);
+        let (hi, lo) = if la > lb { (la, lb) } else { (lb, la) };
+        (hi + 0.05) / (lo + 0.05)
+    }
+
+    #[test]
+    fn test_palette_text_contrast_across_all_brightness_and_accents() {
+        for brightness in Brightness::ALL {
+            for accent in Accent::ALL {
+                let p = ThemePalette::from(brightness, accent);
+                assert!(
+                    contrast_ratio(p.text_primary, p.panel_bg) >= 4.5,
+                    "text_primary contrast too low for {:?}/{:?}",
+                    brightness,
+                    accent
+                );
+                assert!(
+                    contrast_ratio(p.text_primary, p.card_bg) >= 4.5,
+                    "card text_primary contrast too low for {:?}/{:?}",
+                    brightness,
+                    accent
+                );
+                assert!(
+                    contrast_ratio(p.on_accent, p.accent) >= 4.5,
+                    "on_accent contrast too low for {:?}/{:?}",
+                    brightness,
+                    accent
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn test_weeding_box_distinct_from_active_path() {
+        for brightness in Brightness::ALL {
+            for accent in Accent::ALL {
+                let p = ThemePalette::from(brightness, accent);
+                assert_ne!(
+                    p.weeding_box, p.path_active,
+                    "weeding_box must remain visually distinct from path_active"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn test_origin_corner_short_names() {
+        assert_eq!(CanvasOriginCorner::BottomRight.short_name(), "Origin: Bottom-Right");
+        assert_eq!(CanvasOriginCorner::BottomLeft.short_name(), "Origin: Bottom-Left");
+        assert_eq!(CanvasOriginCorner::TopLeft.short_name(), "Origin: Top-Left");
+    }
+
+    #[test]
+    fn test_machine_axis_options_change_hpgl_and_test_box() {
+        let mut app = RedsailGuiApp::default();
+        app.add_svg_content(EMBEDDED_AXIS_TEST_SVG, "axis_test.svg", None);
+
+        let (base_hpgl, _) = app.generate_current_hpgl().unwrap();
+
+        app.machine_flip_x = !app.machine_flip_x;
+        app.transform_dirty = true;
+        let (flip_x_hpgl, _) = app.generate_current_hpgl().unwrap();
+        assert_ne!(base_hpgl, flip_x_hpgl, "machine_flip_x must change HP-GL output");
+
+        app.machine_flip_y = !app.machine_flip_y;
+        app.transform_dirty = true;
+        let (flip_xy_hpgl, _) = app.generate_current_hpgl().unwrap();
+        assert_ne!(flip_x_hpgl, flip_xy_hpgl, "machine_flip_y must change HP-GL output");
+
+        app.machine_swap_xy = false;
+        app.transform_dirty = true;
+        app.ensure_transform_computed();
+        let unswapped_out = app.machine_cache.as_ref().unwrap().clone();
+        let plan = RedsailGuiApp::build_test_box_hpgl(&unswapped_out, 20, 40).unwrap();
+        // axis_test.svg is wider (61mm) than tall (40mm) when swap_xy is false
+        assert!(
+            plan.width_mm > plan.height_mm,
+            "unswapped axis_test.svg should have w ({}) > h ({})",
+            plan.width_mm,
+            plan.height_mm
+        );
+        // First PU corner after PU; should use (min_x, min_y), not swapped (min_y, min_x)
+        let (bx0, by0, bx1, by1) = unswapped_out.active_bounds;
+        let expected_corner = format!("PU{},{};", mm_to_plotter(bx1), mm_to_plotter(by0));
+        assert!(
+            plan.hpgl.contains(&expected_corner),
+            "test box {} missing expected corner {} (bounds {:?})",
+            plan.hpgl,
+            expected_corner,
+            (bx0, by0, bx1, by1)
+        );
+    }
+
+    #[test]
+    fn test_design_rotation_and_mirror_affect_both_canvas_and_machine() {
+        let mut app = RedsailGuiApp::default();
+        app.add_svg_content(EMBEDDED_AXIS_TEST_SVG, "axis_test.svg", None);
+        app.ensure_transform_computed();
+
+        let c0 = app.canvas_cache.as_ref().unwrap().active_bounds;
+        let m0 = app.machine_cache.as_ref().unwrap().active_bounds;
+        let w0 = c0.2 - c0.0;
+        let h0 = c0.3 - c0.1;
+        assert!(w0 > h0);
+
+        // 90° rotation swaps width and height on both canvas and machine
+        app.design_rotation = DesignRotation::Deg90;
+        app.transform_dirty = true;
+        app.ensure_transform_computed();
+        let c90 = app.canvas_cache.as_ref().unwrap().active_bounds;
+        let m90 = app.machine_cache.as_ref().unwrap().active_bounds;
+        assert!((c90.2 - c90.0 - h0).abs() < 1e-6);
+        assert!((c90.3 - c90.1 - w0).abs() < 1e-6);
+        assert_ne!(m0, m90, "design_rotation must also rotate machine output");
+
+        // Horizontal mirror preserves bounds and changes HP-GL coordinates
+        let (hpgl_before_mirror, _) = app.generate_current_hpgl().unwrap();
+        app.design_mirror_h = true;
+        app.transform_dirty = true;
+        let (hpgl_after_mirror, _) = app.generate_current_hpgl().unwrap();
+        assert_ne!(hpgl_before_mirror, hpgl_after_mirror);
+    }
+
+    #[test]
+    fn test_default_hardware_axes_match_precision_jog() {
+        // Precision Jog convention:
+        //   Feed+ -> +hpgl_x, Retr- -> -hpgl_x
+        //   Left  -> +hpgl_y, Right -> -hpgl_y
+        //   Origin (0,0) -> Bottom-Right
+        let mut app = RedsailGuiApp::default();
+        assert!(app.machine_flip_x && app.machine_flip_y && app.machine_swap_xy);
+
+        // Asymmetric SVG: vertical bar near Left edge (x=0, y=0..40) and horizontal bar near Top edge (x=0..80, y=0)
+        let l_svg = r#"<svg xmlns="http://www.w3.org/2000/svg" width="80mm" height="40mm" viewBox="0 0 80 40"><path d="M 0 0 L 80 0 L 0 40 Z"/></svg>"#;
+        app.add_svg_content(l_svg, "jog_align.svg", None);
+        app.ensure_transform_computed();
+
+        let mach = app.machine_cache.as_ref().unwrap();
+        let pts = &mach.active_paths[0];
+        // SVG Top-Left (0, 0) -> max Feed (+hpgl_x) and max Left (+hpgl_y)
+        let top_left_mach = pts[0];
+        // SVG Top-Right (80, 0) -> max Feed (+hpgl_x) and min Left/origin Right (0)
+        let top_right_mach = pts[1];
+        // SVG Bottom-Left (0, 40) -> min Feed/origin Bottom (0) and max Left (+hpgl_y)
+        let bot_left_mach = pts[2];
+
+        assert!(top_left_mach.x > bot_left_mach.x, "SVG top should have larger Feed (+hpgl_x) than SVG bottom");
+        assert!(top_left_mach.y > top_right_mach.y, "SVG left should have larger Carriage (+hpgl_y) than SVG right");
+        assert!((top_left_mach.x - top_right_mach.x).abs() < 1e-6, "SVG top edge should keep constant Feed");
+        assert!((top_left_mach.y - bot_left_mach.y).abs() < 1e-6, "SVG left edge should keep constant Carriage");
+
+        // Verify DesignRotation::Deg90 rotates clockwise: SVG Top-Left moves to new Top-Right
+        let c0 = app.canvas_cache.as_ref().unwrap().active_bounds;
+        let orig_h = c0.3 - c0.1;
+        app.design_rotation = DesignRotation::Deg90;
+        app.transform_dirty = true;
+        app.ensure_transform_computed();
+        let rot_pts = &app.canvas_cache.as_ref().unwrap().active_paths[0];
+        assert!((rot_pts[0].x - (c0.0 + orig_h)).abs() < 1e-6);
+        assert!((rot_pts[0].y - c0.1).abs() < 1e-6);
+    }
 }

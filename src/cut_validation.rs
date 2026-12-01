@@ -6,13 +6,13 @@ use kurbo::Point;
 
 /// Physical limits of the plotter / cutting job.
 /// `max_cut_width_mm` is enforced; `max_cut_length_mm` is `None` when feed length is unlimited.
-/// `min_feature_mm` is the smallest cut feature the blade can reliably produce
-/// (typically >= 2.0 x blade_offset).
+/// NOTE: `min_feature` is a blade capability parameter kept in the UI for documentation,
+/// but is not enforced per-segment during validation (curve flattening produces
+/// short chords that are routine curve geometry, not small features).
 #[derive(Debug, Clone, Copy)]
 pub struct CutLimits {
     pub max_cut_width_mm: Option<f64>,
     pub max_cut_length_mm: Option<f64>,
-    pub min_feature_mm: f64,
 }
 
 impl Default for CutLimits {
@@ -20,7 +20,6 @@ impl Default for CutLimits {
         Self {
             max_cut_width_mm: Some(600.0), // common Redsail max carriage width
             max_cut_length_mm: None,       // feed length unlimited
-            min_feature_mm: 0.5,           // 2.0 x 0.25 mm default blade offset
         }
     }
 }
@@ -66,43 +65,30 @@ pub fn validate_cut_limits(
     let width_mm = max_x - min_x;
     let length_mm = max_y - min_y;
 
-    if let Some(max_w) = limits.max_cut_width_mm {
-        if width_mm > max_w {
-            return Err(format!(
-                "Cut width {:.1} mm exceeds plotter max width {:.1} mm",
-                width_mm, max_w
-            ));
-        }
+    if let Some(max_w) = limits.max_cut_width_mm
+        && width_mm > max_w
+    {
+        return Err(format!(
+            "Cut width {:.1} mm exceeds plotter max width {:.1} mm",
+            width_mm, max_w
+        ));
     }
 
-    if let Some(max_l) = limits.max_cut_length_mm {
-        if length_mm > max_l {
-            return Err(format!(
-                "Cut length {:.1} mm exceeds plotter max length {:.1} mm",
-                length_mm, max_l
-            ));
-        }
+    if let Some(max_l) = limits.max_cut_length_mm
+        && length_mm > max_l
+    {
+        return Err(format!(
+            "Cut length {:.1} mm exceeds plotter max length {:.1} mm",
+            length_mm, max_l
+        ));
     }
 
     // ---- Min feature size ----
-    if limits.min_feature_mm > 0.0 {
-        for path in active_paths {
-            if path.len() < 2 {
-                continue;
-            }
-            for window in path.windows(2) {
-                let dx = window[1].x - window[0].x;
-                let dy = window[1].y - window[0].y;
-                let seg = (dx * dx + dy * dy).sqrt();
-                if seg > 0.0 && seg < limits.min_feature_mm {
-                    return Err(format!(
-                        "Cut segment {:.2} mm below min feature {:.2} mm (2 x blade offset)",
-                        seg, limits.min_feature_mm
-                    ));
-                }
-            }
-        }
-    }
+    // NOTE: `min_feature` is a blade capability parameter, not a per-segment
+    // validation. After curve flattening, adjacent segments are routinely
+    // shorter than min_feature (they are curve chords, not small features).
+    // Enforcing min_feature on flattened segments would reject normal curved
+    // SVGs. Overall bounds are already checked via max_cut_width_mm above.
 
     Ok(())
 }
@@ -160,15 +146,17 @@ mod tests {
     }
 
     #[test]
-    fn test_segment_below_min_feature() {
+    fn test_min_feature_not_enforced_on_segments() {
+        // Adjacent segments shorter than min_feature are OK - they are
+        // curve chords, not small features. min_feature is not enforced
+        // per-segment after flattening.
         let paths = vec![vec![
             Point::new(0.0, 0.0),
-            Point::new(0.1, 0.0), // 0.1 mm segment < 0.5 mm min
+            Point::new(0.1, 0.0), // 0.1 mm segment < 0.5 mm min, but OK
             Point::new(10.0, 0.0),
         ]];
         let limits = CutLimits::default();
-        let err = validate_cut_limits(&paths, None, &limits).unwrap_err();
-        assert!(err.contains("below min feature"));
+        assert!(validate_cut_limits(&paths, None, &limits).is_ok());
     }
 
     #[test]

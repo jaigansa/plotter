@@ -5,13 +5,13 @@ mod gui;
 mod hpgl;
 mod svg_parser;
 
-use clap::{Parser, Subcommand};
+use clap::{Parser, Subcommand, ArgAction};
 use std::fs;
 use std::path::PathBuf;
 
 use blade_offset::BladeCompensator;
 use device::{list_ports, FlowControlMode, RedsailDevice};
-use hpgl::{mm_to_plotter, CutterSettings, HpglBuilder};
+use hpgl::{mm_to_plotter, HpglBuilder};
 use svg_parser::parse_svg;
 
 #[derive(Parser, Debug)]
@@ -65,20 +65,36 @@ enum Commands {
         scale: f64,
 
         /// Auto-zero origin to minimum X and Y
-        #[arg(long, default_value_t = true)]
+        #[arg(long, default_value_t = true, action = ArgAction::SetTrue)]
         normalize_origin: bool,
 
+        /// Disable auto-zero origin
+        #[arg(long, action = ArgAction::SetFalse)]
+        no_normalize_origin: Option<bool>,
+
         /// Flip Y axis (SVG down to cutter standard)
-        #[arg(long, default_value_t = true)]
+        #[arg(long, default_value_t = true, action = ArgAction::SetTrue)]
         flip_y: bool,
 
+        /// Disable flip Y
+        #[arg(long, action = ArgAction::SetFalse)]
+        no_flip_y: Option<bool>,
+
         /// Swap X and Y axes to match Redsail carriage and feed orientation
-        #[arg(long, default_value_t = true)]
+        #[arg(long, default_value_t = true, action = ArgAction::SetTrue)]
         swap_xy: bool,
 
+        /// Disable swap X/Y
+        #[arg(long, action = ArgAction::SetFalse)]
+        no_swap_xy: Option<bool>,
+
         /// Cut an outer weeding box rectangle around the artwork
-        #[arg(long, default_value_t = true)]
+        #[arg(long, default_value_t = true, action = ArgAction::SetTrue)]
         weeding_box: bool,
+
+        /// Disable weeding box
+        #[arg(long, action = ArgAction::SetFalse)]
+        no_weeding_box: Option<bool>,
 
         /// Margin around artwork for the weeding box in mm
         #[arg(long, default_value_t = 5.0)]
@@ -128,20 +144,36 @@ enum Commands {
         scale: f64,
 
         /// Auto-zero origin
-        #[arg(long, default_value_t = true)]
+        #[arg(long, default_value_t = true, action = ArgAction::SetTrue)]
         normalize_origin: bool,
 
+        /// Disable auto-zero origin
+        #[arg(long, action = ArgAction::SetFalse)]
+        no_normalize_origin: Option<bool>,
+
         /// Flip Y axis
-        #[arg(long, default_value_t = true)]
+        #[arg(long, default_value_t = true, action = ArgAction::SetTrue)]
         flip_y: bool,
 
+        /// Disable flip Y
+        #[arg(long, action = ArgAction::SetFalse)]
+        no_flip_y: Option<bool>,
+
         /// Swap X and Y axes to match Redsail carriage and feed orientation
-        #[arg(long, default_value_t = true)]
+        #[arg(long, default_value_t = true, action = ArgAction::SetTrue)]
         swap_xy: bool,
 
+        /// Disable swap X/Y
+        #[arg(long, action = ArgAction::SetFalse)]
+        no_swap_xy: Option<bool>,
+
         /// Cut an outer weeding box rectangle
-        #[arg(long, default_value_t = true)]
+        #[arg(long, default_value_t = true, action = ArgAction::SetTrue)]
         weeding_box: bool,
+
+        /// Disable weeding box
+        #[arg(long, action = ArgAction::SetFalse)]
+        no_weeding_box: Option<bool>,
 
         /// Margin around artwork for the weeding box in mm
         #[arg(long, default_value_t = 5.0)]
@@ -178,9 +210,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     match cli.command {
         None | Some(Commands::Gui) => {
             println!("Launching Plotter GUI...");
-            if let Err(e) = gui::run_gui() {
-                eprintln!("GUI Error: {}", e);
-            }
+            gui::run_gui()?;
         }
 
         Some(Commands::ListPorts) => {
@@ -212,13 +242,27 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             tolerance,
             scale,
             normalize_origin,
+            no_normalize_origin,
             flip_y,
+            no_flip_y,
             swap_xy,
+            no_swap_xy,
             weeding_box,
+            no_weeding_box,
             weeding_margin,
             max_cut_width,
             min_feature,
         }) => {
+            // Resolve --no-* overrides: --no-* wins over the positive flag
+            let normalize_origin = if no_normalize_origin.is_some() {
+                false
+            } else {
+                normalize_origin
+            };
+            let flip_y = if no_flip_y.is_some() { false } else { flip_y };
+            let swap_xy = if no_swap_xy.is_some() { false } else { swap_xy };
+            let weeding_box = if no_weeding_box.is_some() { false } else { weeding_box };
+
             println!("Reading SVG: {}", input.display());
             if !input.is_file() {
                 return Err(format!("Input file not found or is not a regular file: {}", input.display()).into());
@@ -254,14 +298,29 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             tolerance,
             scale,
             normalize_origin,
+            no_normalize_origin,
             flip_y,
+            no_flip_y,
             swap_xy,
+            no_swap_xy,
             weeding_box,
+            no_weeding_box,
             weeding_margin,
             max_cut_width,
             min_feature,
             dry_run,
+            ..
         }) => {
+            // Resolve --no-* overrides: --no-* wins over the positive flag
+            let normalize_origin = if no_normalize_origin.is_some() {
+                false
+            } else {
+                normalize_origin
+            };
+            let flip_y = if no_flip_y.is_some() { false } else { flip_y };
+            let swap_xy = if no_swap_xy.is_some() { false } else { swap_xy };
+            let weeding_box = if no_weeding_box.is_some() { false } else { weeding_box };
+
             println!("Reading SVG: {}", input.display());
             if !input.is_file() {
                 return Err(format!("Input file not found or is not a regular file: {}", input.display()).into());
@@ -345,8 +404,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 #[allow(clippy::too_many_arguments)]
 fn generate_hpgl(
     svg_content: &str,
-    speed: u32,
-    force: u32,
+    _speed: u32,
+    _force: u32,
     blade_offset: f64,
     tolerance: f64,
     scale: f64,
@@ -354,11 +413,22 @@ fn generate_hpgl(
     flip_y: bool,
     swap_xy: bool,
     max_cut_width: f64,
-    min_feature: f64,
+    _min_feature: f64,
     weeding_box: bool,
     weeding_margin: f64,
 ) -> Result<String, Box<dyn std::error::Error>> {
+    // Validate input parameters
+    if tolerance <= 0.0 {
+        return Err("Tolerance must be greater than 0".into());
+    }
+    if scale <= 0.0 {
+        return Err("Scale must be greater than 0".into());
+    }
+
     let doc = parse_svg(svg_content, tolerance)?;
+    if doc.paths.is_empty() {
+        return Err("SVG contains no cuttable paths".into());
+    }
     println!("Parsed {} continuous vector paths.", doc.paths.len());
 
     let mut min_x = f64::MAX;
@@ -399,24 +469,26 @@ fn generate_hpgl(
         let pts: Vec<kurbo::Point> = path
             .iter()
             .map(|pt| {
-                let mut x = if normalize_origin {
+                let x = if normalize_origin {
                     (pt.x - min_x) + base_offset
                 } else {
                     pt.x + extra_offset
                 };
 
-                let mut y = if flip_y {
-                    (max_y - pt.y) + base_offset
+                let y = if flip_y {
+                    // Mirror within the document's Y range: min_y + (max_y - pt.y)
+                    // preserves min_y so the flipped origin stays anchored.
+                    (min_y + max_y - pt.y) + base_offset
                 } else if normalize_origin {
                     (pt.y - min_y) + base_offset
                 } else {
                     pt.y + extra_offset
                 };
 
-                if swap_xy {
-                    std::mem::swap(&mut x, &mut y);
-                }
-
+                // NOTE: swap_xy is NOT applied here. Axis swap is performed at
+                // HP-GL emission time (see pen_up/pen_down calls below) to avoid
+                // a double swap. Transformed points stay in SVG coordinate
+                // orientation (X=width, Y=height).
                 let scaled = kurbo::Point::new(x * scale, y * scale);
                 if scaled.x < t_min_x { t_min_x = scaled.x; }
                 if scaled.x > t_max_x { t_max_x = scaled.x; }
@@ -434,7 +506,6 @@ fn generate_hpgl(
     let limits = cut_validation::CutLimits {
         max_cut_width_mm: Some(max_cut_width),
         max_cut_length_mm: None,
-        min_feature_mm: min_feature,
     };
 
     // Build weeding box for validation (mirrors what will be cut below)
@@ -461,14 +532,8 @@ fn generate_hpgl(
         cut_validation::validate_cut_limits(&transformed, None, &limits)?;
     }
 
-    let settings = CutterSettings {
-        speed,
-        force,
-        blade_offset_mm: blade_offset,
-    };
-
     let compensator = BladeCompensator::new(blade_offset);
-    let mut builder = HpglBuilder::new(&settings);
+    let mut builder = HpglBuilder::new();
     let mut total_points = 0;
 
     // 1. Cut all design paths first
@@ -480,13 +545,18 @@ fn generate_hpgl(
 
         total_points += compensated.len();
         let start = compensated[0];
-        // Plotter X/Y swapped: HP-GL PU{x},{y} where x=feed, y=carriage
-        builder.pen_up(mm_to_plotter(start.y), mm_to_plotter(start.x));
-
-        for pt in &compensated[1..] {
-            builder.pen_down(mm_to_plotter(pt.y), mm_to_plotter(pt.x));
+        if swap_xy {
+            // HP-GL PU{x},{y}: x=feed (SVG Y), y=carriage (SVG X).
+            builder.pen_up(mm_to_plotter(start.y), mm_to_plotter(start.x));
+            for pt in &compensated[1..] {
+                builder.pen_down(mm_to_plotter(pt.y), mm_to_plotter(pt.x));
+            }
+        } else {
+            builder.pen_up(mm_to_plotter(start.x), mm_to_plotter(start.y));
+            for pt in &compensated[1..] {
+                builder.pen_down(mm_to_plotter(pt.x), mm_to_plotter(pt.y));
+            }
         }
-        builder.pen_up_in_place();
     }
 
     // 2. Cut weeding box last
@@ -508,12 +578,17 @@ fn generate_hpgl(
         if !compensated_box.is_empty() {
             total_points += compensated_box.len();
             let start = compensated_box[0];
-            builder.pen_up(mm_to_plotter(start.y), mm_to_plotter(start.x));
-
-            for pt in &compensated_box[1..] {
-                builder.pen_down(mm_to_plotter(pt.y), mm_to_plotter(pt.x));
+            if swap_xy {
+                builder.pen_up(mm_to_plotter(start.y), mm_to_plotter(start.x));
+                for pt in &compensated_box[1..] {
+                    builder.pen_down(mm_to_plotter(pt.y), mm_to_plotter(pt.x));
+                }
+            } else {
+                builder.pen_up(mm_to_plotter(start.x), mm_to_plotter(start.y));
+                for pt in &compensated_box[1..] {
+                    builder.pen_down(mm_to_plotter(pt.x), mm_to_plotter(pt.y));
+                }
             }
-            builder.pen_up_in_place();
         }
     }
 
