@@ -1,14 +1,7 @@
 //! HP-GL (Hewlett-Packard Graphics Language) Generator for Redsail Vinyl Cutters
 //! Standard resolution: 1016 DPI (40 units / mm, 0.025 mm per step)
 
-use std::cmp::max;
-
 pub const STEPS_PER_MM: f64 = 40.0;
-
-/// Default max straight-segment length for curve tessellation (mm).
-/// 0.3–0.5 mm recommended for smooth vinyl cutting.
-#[allow(dead_code)]
-pub const DEFAULT_MAX_SEGMENT_MM: f64 = 0.3;
 
 /// Default polyline simplification error bound in mm (1 plotter step = 0.025 mm at 1016 DPI).
 pub const DEFAULT_PLOTTER_SIMPLIFY_MM: f64 = 0.025;
@@ -93,169 +86,15 @@ impl HpglBuilder {
     }
 }
 
+pub const MAX_PLOTTER_STEPS: i32 = 800_000; // 20,000 mm (20 m) safety cap
+
 /// Convert millimeters to Redsail cutter step coordinates (`1016` steps/inch = `40` steps/mm).
-/// Clamps negative coordinates to `0` per SKILL.md coordinate contract.
+/// Clamps negative coordinates to `0` and rejects non-finite/runaway coordinates.
 pub fn mm_to_plotter(mm: f64) -> i32 {
-    ((mm * STEPS_PER_MM).round() as i32).max(0)
-}
-
-// ----------------------------------------------------------------
-// Curve tessellation (ported from redsail-curve-cutter skill)
-// ----------------------------------------------------------------
-
-/// Approximate a circular arc as a polyline.
-/// Angles in radians. `end_angle > start_angle` (CCW).
-/// Segment count derived from arc length / `max_segment_mm`.
-#[allow(dead_code)]
-pub fn tessellate_arc(
-    cx: f64,
-    cy: f64,
-    radius: f64,
-    start_angle: f64,
-    end_angle: f64,
-    max_segment_mm: f64,
-) -> Vec<CurvePoint> {
-    let sweep = end_angle - start_angle;
-    if sweep <= 0.0 || radius <= 0.0 {
-        return Vec::new();
+    if !mm.is_finite() {
+        return 0;
     }
-
-    let arc_len = radius * sweep.abs();
-    let n_segments = max(2, (arc_len / max_segment_mm).ceil() as usize);
-    let step = sweep / n_segments as f64;
-
-    (0..=n_segments)
-        .map(|i| {
-            let a = start_angle + step * i as f64;
-            CurvePoint {
-                x: cx + radius * a.cos(),
-                y: cy + radius * a.sin(),
-            }
-        })
-        .collect()
-}
-
-/// Approximate a cubic Bezier curve using adaptive de Casteljau subdivision.
-/// Keeps subdividing until each segment is straight enough (max chord deviation
-/// < 25% of `max_segment_mm`), then enforces a uniform segment length cap so no
-/// segment exceeds `max_segment_mm`.
-#[allow(dead_code)]
-pub fn tessellate_bezier_cubic(
-    p0: CurvePoint,
-    p1: CurvePoint,
-    p2: CurvePoint,
-    p3: CurvePoint,
-    max_segment_mm: f64,
-) -> Vec<CurvePoint> {
-    fn max_chord_deviation(pts: &[CurvePoint]) -> Option<f64> {
-        if pts.len() < 3 {
-            return Some(0.0);
-        }
-        let a = pts[0];
-        let b = pts[pts.len() - 1];
-        let dx = b.x - a.x;
-        let dy = b.y - a.y;
-        let length = (dx * dx + dy * dy).sqrt();
-        if length <= 1e-9 {
-            return None;
-        }
-        let mut max_d: f64 = 0.0;
-        for p in &pts[1..pts.len() - 1] {
-            let d = (dx * (a.y - p.y) - dy * (a.x - p.x)).abs() / length;
-            max_d = max_d.max(d);
-        }
-        Some(max_d)
-    }
-
-    fn subdivide(
-        pts: &[CurvePoint],
-        max_segment_mm: f64,
-        depth: usize,
-    ) -> Vec<CurvePoint> {
-        if depth > 20 {
-            return pts.to_vec();
-        }
-        let p0 = pts[0];
-        let p1 = pts[1];
-        let p2 = pts[2];
-        let p3 = pts[3];
-
-        match max_chord_deviation(pts) {
-            None => {
-                // Endpoints coincide: collapse only if control points also coincide (not a teardrop loop)
-                let spread = (p1.x - p0.x).hypot(p1.y - p0.y).max((p2.x - p0.x).hypot(p2.y - p0.y));
-                if spread <= 1e-9 {
-                    return vec![p0];
-                }
-            }
-            Some(worst) if worst < max_segment_mm * 0.25 => {
-                return vec![p0, p3];
-            }
-            Some(_) => {}
-        }
-
-        // de Casteljau split at t=0.5
-        let p01 = CurvePoint {
-            x: p0.x + (p1.x - p0.x) * 0.5,
-            y: p0.y + (p1.y - p0.y) * 0.5,
-        };
-        let p12 = CurvePoint {
-            x: p1.x + (p2.x - p1.x) * 0.5,
-            y: p1.y + (p2.y - p1.y) * 0.5,
-        };
-        let p23 = CurvePoint {
-            x: p2.x + (p3.x - p2.x) * 0.5,
-            y: p2.y + (p3.y - p2.y) * 0.5,
-        };
-        let p012 = CurvePoint {
-            x: p01.x + (p12.x - p01.x) * 0.5,
-            y: p01.y + (p12.y - p01.y) * 0.5,
-        };
-        let p123 = CurvePoint {
-            x: p12.x + (p23.x - p12.x) * 0.5,
-            y: p12.y + (p23.y - p12.y) * 0.5,
-        };
-        let p0123 = CurvePoint {
-            x: p012.x + (p123.x - p012.x) * 0.5,
-            y: p012.y + (p123.y - p012.y) * 0.5,
-        };
-
-        let left = subdivide(&[p0, p01, p012, p0123], max_segment_mm, depth + 1);
-        let right = subdivide(&[p0123, p123, p23, p3], max_segment_mm, depth + 1);
-
-        // Avoid duplicate join point
-        let mut result = left;
-        result.pop();
-        result.extend(right);
-        result
-    }
-
-    let raw = [p0, p1, p2, p3];
-    let mut result = subdivide(&raw, max_segment_mm, 0);
-
-    if result.len() < 2 {
-        result = vec![p0, p3];
-    }
-
-    // Enforce max segment length via uniform resampling
-    let mut final_pts = vec![result[0]];
-    for &cur in result.iter().skip(1) {
-        let prev = final_pts[final_pts.len() - 1];
-        let dist = ((cur.x - prev.x).powi(2) + (cur.y - prev.y).powi(2)).sqrt();
-        if dist > max_segment_mm {
-            let n = (dist / max_segment_mm).ceil() as usize;
-            for j in 1..=n {
-                let t = j as f64 / n as f64;
-                final_pts.push(CurvePoint {
-                    x: prev.x + (cur.x - prev.x) * t,
-                    y: prev.y + (cur.y - prev.y) * t,
-                });
-            }
-        } else {
-            final_pts.push(cur);
-        }
-    }
-    final_pts
+    ((mm * STEPS_PER_MM).round() as i32).clamp(0, MAX_PLOTTER_STEPS)
 }
 
 fn point_to_segment_distance(p: CurvePoint, a: CurvePoint, b: CurvePoint) -> f64 {
@@ -467,70 +306,9 @@ mod tests {
         assert!(hpgl.contains("PD20,0;PD30,30;"));
         assert_eq!(mm_to_plotter(-2.5), 0);
         assert_eq!(mm_to_plotter(25.4), 1016); // exact 1016 steps/inch
-    }
-
-    #[test]
-    fn test_tessellate_arc_full_circle() {
-        let arc = tessellate_arc(50.0, 50.0, 20.0, 0.0, 2.0 * std::f64::consts::PI, 0.3);
-        assert!(arc.len() > 4, "circle should tessellate into multiple segments");
-        // First and last points should be near each other (full circle closes)
-        let first = &arc[0];
-        let last = &arc[arc.len() - 1];
-        let dist = ((first.x - last.x).powi(2) + (first.y - last.y).powi(2)).sqrt();
-        assert!(dist < 1.0, "full circle should close, got gap {} mm", dist);
-        // All points should be at radius ~20 from center
-        for p in &arc {
-            let r = ((p.x - 50.0).powi(2) + (p.y - 50.0).powi(2)).sqrt();
-            assert!((r - 20.0).abs() < 0.01, "point not on radius 20: r={}", r);
-        }
-    }
-
-    #[test]
-    fn test_tessellate_arc_quarter() {
-        let arc = tessellate_arc(0.0, 0.0, 10.0, 0.0, std::f64::consts::PI / 2.0, 0.5);
-        assert_eq!(arc[0].x, 10.0);
-        assert_eq!(arc[0].y, 0.0);
-        // Last point should be at angle PI/2: (0, 10)
-        let last = &arc[arc.len() - 1];
-        assert!((last.x).abs() < 0.01, "quarter arc end x should be ~0, got {}", last.x);
-        assert!((last.y - 10.0).abs() < 0.01, "quarter arc end y should be ~10, got {}", last.y);
-    }
-
-    #[test]
-    fn test_tessellate_bezier_cubic_linear() {
-        // Collinear control points should produce a straight line
-        let pts = tessellate_bezier_cubic(
-            CurvePoint { x: 0.0, y: 0.0 },
-            CurvePoint { x: 10.0, y: 10.0 },
-            CurvePoint { x: 20.0, y: 20.0 },
-            CurvePoint { x: 30.0, y: 30.0 },
-            5.0,
-        );
-        assert!(pts.len() >= 2);
-        // All points should lie on y=x
-        for p in &pts {
-            assert!((p.x - p.y).abs() < 0.01, "point not on y=x: ({}, {})", p.x, p.y);
-        }
-    }
-
-    #[test]
-    fn test_tessellate_bezier_cubic_max_segment() {
-        // A curved bezier with small max_segment should produce many segments
-        let pts_fine = tessellate_bezier_cubic(
-            CurvePoint { x: 0.0, y: 0.0 },
-            CurvePoint { x: 0.0, y: 30.0 },
-            CurvePoint { x: 30.0, y: 30.0 },
-            CurvePoint { x: 30.0, y: 0.0 },
-            1.0,
-        );
-        let pts_coarse = tessellate_bezier_cubic(
-            CurvePoint { x: 0.0, y: 0.0 },
-            CurvePoint { x: 0.0, y: 30.0 },
-            CurvePoint { x: 30.0, y: 30.0 },
-            CurvePoint { x: 30.0, y: 0.0 },
-            10.0,
-        );
-        assert!(pts_fine.len() > pts_coarse.len(), "smaller max_segment should produce more points");
+        assert_eq!(mm_to_plotter(f64::NAN), 0);
+        assert_eq!(mm_to_plotter(f64::INFINITY), 0);
+        assert_eq!(mm_to_plotter(999_999.0), MAX_PLOTTER_STEPS);
     }
 
     #[test]
@@ -563,7 +341,16 @@ mod tests {
     #[test]
     fn test_simplify_curve_points_reduces_dense_circle_and_keeps_corners() {
         // Dense 500-point circle of radius 20 mm (~0.25 mm raw segments)
-        let dense_circle = tessellate_arc(50.0, 50.0, 20.0, 0.0, 2.0 * std::f64::consts::PI, DEFAULT_MAX_SEGMENT_MM);
+        let n = 500usize;
+        let dense_circle: Vec<CurvePoint> = (0..=n)
+            .map(|i| {
+                let a = 2.0 * std::f64::consts::PI * (i as f64) / (n as f64);
+                CurvePoint {
+                    x: 50.0 + 20.0 * a.cos(),
+                    y: 50.0 + 20.0 * a.sin(),
+                }
+            })
+            .collect();
         assert!(dense_circle.len() > 400);
         let simplified = simplify_curve_points(&dense_circle, DEFAULT_PLOTTER_SIMPLIFY_MM);
         assert!(

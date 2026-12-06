@@ -9,10 +9,13 @@ use kurbo::Point;
 /// NOTE: `min_feature` is a blade capability parameter kept in the UI for documentation,
 /// but is not enforced per-segment during validation (curve flattening produces
 /// short chords that are routine curve geometry, not small features).
+pub const MAX_COORD_MM: f64 = 20_000.0;
+
 #[derive(Debug, Clone, Copy)]
 pub struct CutLimits {
     pub max_cut_width_mm: Option<f64>,
     pub max_cut_length_mm: Option<f64>,
+    pub swap_xy: bool,
 }
 
 impl Default for CutLimits {
@@ -20,6 +23,7 @@ impl Default for CutLimits {
         Self {
             max_cut_width_mm: Some(600.0), // common Redsail max carriage width
             max_cut_length_mm: None,       // feed length unlimited
+            swap_xy: false,
         }
     }
 }
@@ -41,29 +45,35 @@ pub fn validate_cut_limits(
     let mut max_x = f64::MIN;
     let mut max_y = f64::MIN;
 
-    for path in active_paths {
-        for pt in path {
-            if pt.x < min_x { min_x = pt.x; }
-            if pt.x > max_x { max_x = pt.x; }
-            if pt.y < min_y { min_y = pt.y; }
-            if pt.y > max_y { max_y = pt.y; }
+    for pt in active_paths
+        .iter()
+        .flatten()
+        .chain(weeding_box.into_iter().flatten())
+    {
+        if !pt.x.is_finite() || !pt.y.is_finite() {
+            return Err("Cut contains invalid non-finite coordinates.".to_string());
         }
-    }
-    if let Some(wbox) = weeding_box {
-        for pt in wbox {
-            if pt.x < min_x { min_x = pt.x; }
-            if pt.x > max_x { max_x = pt.x; }
-            if pt.y < min_y { min_y = pt.y; }
-            if pt.y > max_y { max_y = pt.y; }
+        if pt.x < -5.0 || pt.y < -5.0 || pt.x > MAX_COORD_MM || pt.y > MAX_COORD_MM {
+            return Err(format!(
+                "Runaway cut coordinate ({:.1}, {:.1}) mm exceeds safe machine bounds.",
+                pt.x, pt.y
+            ));
         }
+        if pt.x < min_x { min_x = pt.x; }
+        if pt.x > max_x { max_x = pt.x; }
+        if pt.y < min_y { min_y = pt.y; }
+        if pt.y > max_y { max_y = pt.y; }
     }
 
     if min_x > max_x || min_y > max_y {
         return Ok(()); // nothing to validate
     }
 
-    let width_mm = max_x - min_x;
-    let length_mm = max_y - min_y;
+    let (width_mm, length_mm) = if limits.swap_xy {
+        (max_y - min_y, max_x - min_x)
+    } else {
+        (max_x - min_x, max_y - min_y)
+    };
 
     if let Some(max_w) = limits.max_cut_width_mm
         && width_mm > max_w
@@ -181,5 +191,38 @@ mod tests {
     fn test_empty_paths_ok() {
         let limits = CutLimits::default();
         assert!(validate_cut_limits(&[], None, &limits).is_ok());
+    }
+
+    #[test]
+    fn test_swap_xy_checks_carriage_width_and_rejects_runaway_coords() {
+        // When swap_xy is true, X is feed (e.g. 900mm long strip OK) and Y is carriage (<= 600mm).
+        let long_strip = vec![vec![
+            Point::new(0.0, 0.0),
+            Point::new(900.0, 0.0),
+            Point::new(900.0, 200.0),
+            Point::new(0.0, 200.0),
+        ]];
+        let swapped = CutLimits {
+            max_cut_width_mm: Some(600.0),
+            max_cut_length_mm: None,
+            swap_xy: true,
+        };
+        assert!(validate_cut_limits(&long_strip, None, &swapped).is_ok());
+
+        let wide_carriage = vec![vec![
+            Point::new(0.0, 0.0),
+            Point::new(100.0, 700.0),
+        ]];
+        let err = validate_cut_limits(&wide_carriage, None, &swapped).unwrap_err();
+        assert!(err.contains("exceeds plotter max width"));
+
+        let runaway = vec![vec![
+            Point::new(0.0, 0.0),
+            Point::new(50_000.0, 10.0),
+        ]];
+        assert!(validate_cut_limits(&runaway, None, &swapped).is_err());
+
+        let nan_pt = vec![vec![Point::new(f64::NAN, 10.0)]];
+        assert!(validate_cut_limits(&nan_pt, None, &swapped).is_err());
     }
 }

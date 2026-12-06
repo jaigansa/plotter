@@ -11,7 +11,7 @@ use std::fs;
 use std::path::PathBuf;
 
 use blade_offset::BladeCompensator;
-use device::{list_ports, FlowControlMode, RedsailDevice};
+use device::{list_ports, FlowControlMode, RedsailDevice, expand_hpgl_commands};
 use hpgl::{order_path_indices, simplify_curve_points, CurvePoint, HpglBuilder, DEFAULT_PLOTTER_SIMPLIFY_MM};
 use svg_parser::parse_svg;
 
@@ -105,10 +105,6 @@ enum Commands {
         #[arg(long, default_value_t = 600.0)]
         max_cut_width: f64,
 
-        /// Minimum cut feature in mm (default 0.5 = 2 x blade offset). Segments smaller are rejected.
-        #[arg(long, default_value_t = 0.5)]
-        min_feature: f64,
-
         /// Simulate the job without sending commands to hardware
         #[arg(long)]
         dry_run: bool,
@@ -116,6 +112,10 @@ enum Commands {
         /// Extra per-segment curve dwell in ms (0 = none, helps stepper FIFO through dense curves)
         #[arg(long, default_value_t = 0)]
         curve_delay_ms: u64,
+
+        /// Split long PD/PU/PA chains into chunks of N coordinate pairs per command
+        #[arg(long, default_value_t = 1)]
+        chord_pairs: usize,
     },
 
     /// Convert an SVG vector file directly into an HP-GL file (.plt / .hpgl)
@@ -188,9 +188,9 @@ enum Commands {
         #[arg(long, default_value_t = 600.0)]
         max_cut_width: f64,
 
-        /// Minimum cut feature in mm (default 0.5 = 2 x blade offset). Segments smaller are rejected.
-        #[arg(long, default_value_t = 0.5)]
-        min_feature: f64,
+        /// Split long PD/PU/PA chains into chunks of N coordinate pairs per command
+        #[arg(long, default_value_t = 1)]
+        chord_pairs: usize,
     },
 
     /// Send a pre-generated HP-GL file directly to the plotter
@@ -206,6 +206,16 @@ enum Commands {
         /// Baud rate
         #[arg(short, long, default_value_t = 9600)]
         baud: u32,
+
+        /// Send each HP-GL command separately (one serial write per semicolon-terminated command,
+        /// keeping the `;` at the end of each line)
+        #[arg(long, default_value_t = false)]
+        line_by_line: bool,
+
+        /// Split long PD/PU/PA chains into chunks of N coordinate pairs per command
+        /// (blade stays down between chunks). 1 = one pair per command (no splitting).
+        #[arg(long, default_value_t = 1)]
+        chord_pairs: usize,
     },
 }
 
@@ -254,6 +264,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             no_weeding_box,
             weeding_margin,
             max_cut_width,
+            chord_pairs,
             ..
         }) => {
             let hpgl_data = prepare_hpgl_from_cli(
@@ -268,6 +279,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 weeding_box && no_weeding_box.is_none(),
                 weeding_margin,
             )?;
+
+            // Apply multi-chord splitting to the exported HP-GL
+            let hpgl_data = expand_hpgl_commands(&hpgl_data, chord_pairs);
 
             fs::write(&output, &hpgl_data)?;
             println!("Exported HP-GL to: {} ({} bytes)", output.display(), hpgl_data.len());
@@ -293,6 +307,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             max_cut_width,
             dry_run,
             curve_delay_ms,
+            chord_pairs,
             ..
         }) => {
             let hpgl_data = prepare_hpgl_from_cli(
@@ -347,10 +362,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             println!("Connecting to {} at {} baud (Paced Flow Control)...", target_port, baud);
             let mut device = RedsailDevice::open(&target_port, baud, FlowControlMode::None)?;
 
-            let machine_speed_mms = (speed as f64) * 10.0; // cm/s → mm/s
+            let panel_speed_mms = (speed as f64) * 10.0; // cm/s → mm/s
+            let machine_speed_mms = (panel_speed_mms * 0.50).clamp(25.0, 80.0);
             println!(
-                "Note: Set Redsail hardware panel speed to {} mm/s ({} cm/s) and blade force before sending.",
-                machine_speed_mms as u32, speed
+                "Note: Set Redsail hardware panel speed to {} mm/s ({} cm/s) and blade force before sending (PC pacing: {:.0} mm/s).",
+                panel_speed_mms as u32, speed, machine_speed_mms
             );
             println!("Streaming cut job to cutter (with FIFO pacing)...");
             let completed = device.send_hpgl_cancellable_paced(
@@ -359,6 +375,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 None,
                 machine_speed_mms,
                 curve_delay_ms,
+                chord_pairs,
             )?;
             if !completed {
                 return Err("Cut job was aborted".into());
@@ -366,7 +383,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             println!("Cut completed successfully!");
         }
 
-        Some(Commands::Send { input, port, baud }) => {
+        Some(Commands::Send { input, port, baud, line_by_line, chord_pairs }) => {
             println!("Reading HP-GL file: {}", input.display());
             if !input.is_file() {
                 return Err(format!("Input file not found or is not a regular file: {}", input.display()).into());
@@ -380,7 +397,24 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 "Note: Set Redsail hardware panel speed (>= 25 mm/s) and blade force before sending."
             );
             println!("Sending {} bytes to cutter...", hpgl_data.len());
-            device.send_hpgl(&hpgl_data)?;
+
+            if line_by_line {
+                println!("Mode: line-by-line (one command per write, `;` kept at end of each line)");
+                let machine_speed_mms = 25.0; // mm/s default pacing speed
+                let completed = device.send_hpgl_line_by_line(
+                    &hpgl_data,
+                    None,
+                    None,
+                    machine_speed_mms,
+                    0,
+                    chord_pairs,
+                )?;
+                if !completed {
+                    return Err("Send was aborted".into());
+                }
+            } else {
+                device.send_hpgl(&hpgl_data, chord_pairs)?;
+            }
             println!("Transmission complete!");
         }
     }
@@ -522,6 +556,7 @@ fn generate_hpgl(
     let limits = cut_validation::CutLimits {
         max_cut_width_mm: Some(max_cut_width),
         max_cut_length_mm: None,
+        swap_xy: false,
     };
 
     // Build weeding box once for both validation and cutting

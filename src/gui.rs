@@ -47,103 +47,19 @@ impl CanvasOriginCorner {
     }
 }
 
-/// Interface brightness: four fixed levels that never follow the system.
-#[cfg_attr(not(test), allow(dead_code))]
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum Brightness {
-    Dark,
-    #[default]
-    MediumDark,
-    MediumLight,
-    Light,
-}
-
-impl Brightness {
-    #[cfg(test)]
-    pub const ALL: [Brightness; 4] = [
-        Brightness::Dark,
-        Brightness::MediumDark,
-        Brightness::MediumLight,
-        Brightness::Light,
-    ];
-
-    pub fn is_dark(self) -> bool {
-        matches!(self, Brightness::Dark | Brightness::MediumDark)
-    }
-}
-
-/// Interface accent color: the one color for what is on, chosen or focused.
-#[cfg_attr(not(test), allow(dead_code))]
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum Accent {
-    #[default]
-    Coral,
-    Blue,
-    Violet,
-    Green,
-    Amber,
-    Pink,
-}
-
-impl Accent {
-    #[cfg(test)]
-    pub const ALL: [Accent; 6] = [
-        Accent::Coral,
-        Accent::Blue,
-        Accent::Violet,
-        Accent::Green,
-        Accent::Amber,
-        Accent::Pink,
-    ];
-
-    /// The accent's seed colour (`0xRRGGBB`) on dark panels.
-    fn seed_hex(self) -> u32 {
-        match self {
-            Accent::Coral => 0xf06a52,
-            Accent::Blue => 0x5b96ff,
-            Accent::Violet => 0xa98bff,
-            Accent::Green => 0x3fcf8e,
-            Accent::Amber => 0xf5b544,
-            Accent::Pink => 0xf36aa3,
-        }
-    }
-
-    pub fn color(self) -> Color32 {
-        let h = self.seed_hex();
-        Color32::from_rgb((h >> 16) as u8, (h >> 8) as u8, h as u8)
-    }
-
-    /// Slightly deeper accent for high-contrast rendering on light drafting surfaces.
-    pub fn light_surface_color(self) -> Color32 {
-        match self {
-            Accent::Coral => Color32::from_rgb(194, 52, 30),
-            Accent::Blue => Color32::from_rgb(37, 99, 235),
-            Accent::Violet => Color32::from_rgb(109, 40, 217),
-            Accent::Green => Color32::from_rgb(4, 120, 87),
-            Accent::Amber => Color32::from_rgb(168, 72, 6),
-            Accent::Pink => Color32::from_rgb(190, 24, 93),
-        }
-    }
-}
-
-/// Screen mode: how much of the chrome shows around the canvas.
-#[allow(dead_code)]
+/// Screen mode: normal studio workspace or full-screen canvas.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum ScreenMode {
     #[default]
-    Normal, // Full chrome: panels, header, status bar
-    FullScreenMenu, // Canvas fills screen, menu bar stays
-    FullScreen,     // Canvas fills everything
-    Presentation,   // Active artboard on whole screen, no chrome
+    Normal,
+    FullScreen,
 }
 
 impl ScreenMode {
     pub fn label(self) -> &'static str {
         match self {
             ScreenMode::Normal => "Normal",
-            ScreenMode::FullScreenMenu => "Full Screen with Menu",
             ScreenMode::FullScreen => "Full Screen",
-            ScreenMode::Presentation => "Presentation",
         }
     }
 }
@@ -203,10 +119,9 @@ fn contrast_text_on(bg: Color32) -> Color32 {
     }
 }
 
-/// Semantic color tokens derived from `(Brightness, Accent)`.
+/// Semantic color tokens for the default studio theme.
 #[derive(Debug, Clone, Copy)]
 struct ThemePalette {
-    dark: bool,
     panel_bg: Color32,
     window_bg: Color32,
     header_bg: Color32,
@@ -247,194 +162,50 @@ struct ThemePalette {
 }
 
 impl ThemePalette {
-    fn from(brightness: Brightness, accent_choice: Accent) -> Self {
-        let dark = brightness.is_dark();
-        let accent = if dark {
-            accent_choice.color()
-        } else {
-            accent_choice.light_surface_color()
-        };
+    fn default_palette() -> Self {
+        let accent = Color32::from_rgb(0xf0, 0x6a, 0x52);
         let on_accent = contrast_text_on(accent);
-        let accent_soft = Color32::from_rgba_unmultiplied(
-            accent.r(),
-            accent.g(),
-            accent.b(),
-            if dark { 38 } else { 28 },
-        );
+        let accent_soft = Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 38);
+        let weeding_box = Color32::from_rgb(245, 158, 11);
 
-        let weeding_box = if accent_choice == Accent::Amber {
-            if dark {
-                Color32::from_rgb(192, 132, 252)
-            } else {
-                Color32::from_rgb(147, 51, 234)
-            }
-        } else if dark {
-            Color32::from_rgb(245, 158, 11)
-        } else {
-            Color32::from_rgb(217, 119, 6)
-        };
-
-        match brightness {
-            Brightness::Dark => Self {
-                dark: true,
-                panel_bg: Color32::from_rgb(15, 17, 23),
-                window_bg: Color32::from_rgb(20, 23, 31),
-                header_bg: Color32::from_rgb(12, 14, 19),
-                toolbar_bg: Color32::from_rgb(17, 20, 27),
-                card_bg: Color32::from_rgb(22, 25, 34),
-                card_stroke: Color32::from_rgb(38, 43, 58),
-                sub_surface_bg: Color32::from_rgb(11, 13, 18),
-                button_bg: Color32::from_rgb(32, 37, 50),
-                button_hover_bg: Color32::from_rgb(44, 51, 68),
-                divider: Color32::from_rgb(34, 39, 52),
-                text_primary: Color32::from_rgb(236, 240, 248),
-                text_secondary: Color32::from_rgb(168, 178, 198),
-                text_muted: Color32::from_rgb(118, 128, 150),
-                accent,
-                accent_soft,
-                on_accent,
-                success: Color32::from_rgb(52, 211, 153),
-                success_bg: Color32::from_rgb(16, 46, 35),
-                warning: Color32::from_rgb(251, 191, 36),
-                warning_bg: Color32::from_rgb(50, 38, 16),
-                danger: Color32::from_rgb(248, 113, 113),
-                danger_bg: Color32::from_rgb(54, 20, 24),
-                info: Color32::from_rgb(96, 165, 250),
-                canvas_bg: Color32::from_rgb(13, 15, 20),
-                grid_minor: Color32::from_rgb(24, 27, 37),
-                grid_major: Color32::from_rgb(38, 43, 58),
-                path_active: accent,
-                path_inactive: Color32::from_rgb(68, 75, 94),
-                weeding_box,
-                origin_color: Color32::from_rgb(239, 68, 68),
-                axis_x: Color32::from_rgb(248, 113, 113),
-                axis_y: Color32::from_rgb(74, 222, 128),
-                hud_bg: Color32::from_rgba_unmultiplied(16, 19, 27, 228),
-                hud_border: Color32::from_rgb(44, 50, 68),
-                scrim: Color32::from_rgba_unmultiplied(6, 8, 12, 175),
-                layer_tag: Color32::from_rgb(96, 165, 250),
-                group_tag: Color32::from_rgb(251, 191, 36),
-            },
-            Brightness::MediumDark => Self {
-                dark: true,
-                panel_bg: Color32::from_rgb(26, 29, 38),
-                window_bg: Color32::from_rgb(32, 36, 48),
-                header_bg: Color32::from_rgb(21, 24, 32),
-                toolbar_bg: Color32::from_rgb(28, 32, 42),
-                card_bg: Color32::from_rgb(35, 39, 52),
-                card_stroke: Color32::from_rgb(54, 60, 78),
-                sub_surface_bg: Color32::from_rgb(20, 23, 31),
-                button_bg: Color32::from_rgb(46, 52, 69),
-                button_hover_bg: Color32::from_rgb(58, 66, 88),
-                divider: Color32::from_rgb(48, 54, 70),
-                text_primary: Color32::from_rgb(240, 244, 252),
-                text_secondary: Color32::from_rgb(180, 190, 210),
-                text_muted: Color32::from_rgb(134, 145, 168),
-                accent,
-                accent_soft,
-                on_accent,
-                success: Color32::from_rgb(52, 211, 153),
-                success_bg: Color32::from_rgb(20, 54, 42),
-                warning: Color32::from_rgb(251, 191, 36),
-                warning_bg: Color32::from_rgb(58, 44, 20),
-                danger: Color32::from_rgb(248, 113, 113),
-                danger_bg: Color32::from_rgb(62, 24, 28),
-                info: Color32::from_rgb(96, 165, 250),
-                canvas_bg: Color32::from_rgb(20, 22, 30),
-                grid_minor: Color32::from_rgb(31, 35, 48),
-                grid_major: Color32::from_rgb(48, 54, 72),
-                path_active: accent,
-                path_inactive: Color32::from_rgb(84, 92, 114),
-                weeding_box,
-                origin_color: Color32::from_rgb(239, 68, 68),
-                axis_x: Color32::from_rgb(248, 113, 113),
-                axis_y: Color32::from_rgb(74, 222, 128),
-                hud_bg: Color32::from_rgba_unmultiplied(24, 27, 36, 228),
-                hud_border: Color32::from_rgb(56, 63, 84),
-                scrim: Color32::from_rgba_unmultiplied(8, 10, 15, 170),
-                layer_tag: Color32::from_rgb(96, 165, 250),
-                group_tag: Color32::from_rgb(251, 191, 36),
-            },
-            Brightness::MediumLight => Self {
-                dark: false,
-                panel_bg: Color32::from_rgb(236, 239, 246),
-                window_bg: Color32::from_rgb(247, 249, 253),
-                header_bg: Color32::from_rgb(227, 232, 241),
-                toolbar_bg: Color32::from_rgb(241, 244, 250),
-                card_bg: Color32::from_rgb(248, 250, 254),
-                card_stroke: Color32::from_rgb(203, 211, 225),
-                sub_surface_bg: Color32::from_rgb(228, 233, 243),
-                button_bg: Color32::from_rgb(230, 235, 245),
-                button_hover_bg: Color32::from_rgb(214, 222, 236),
-                divider: Color32::from_rgb(210, 217, 230),
-                text_primary: Color32::from_rgb(15, 23, 42),
-                text_secondary: Color32::from_rgb(51, 65, 85),
-                text_muted: Color32::from_rgb(100, 116, 139),
-                accent,
-                accent_soft,
-                on_accent,
-                success: Color32::from_rgb(5, 150, 105),
-                success_bg: Color32::from_rgb(209, 250, 229),
-                warning: Color32::from_rgb(180, 83, 9),
-                warning_bg: Color32::from_rgb(254, 243, 199),
-                danger: Color32::from_rgb(220, 38, 38),
-                danger_bg: Color32::from_rgb(254, 226, 226),
-                info: Color32::from_rgb(37, 99, 235),
-                canvas_bg: Color32::from_rgb(244, 247, 252),
-                grid_minor: Color32::from_rgb(228, 234, 244),
-                grid_major: Color32::from_rgb(203, 213, 225),
-                path_active: accent,
-                path_inactive: Color32::from_rgb(148, 163, 184),
-                weeding_box,
-                origin_color: Color32::from_rgb(220, 38, 38),
-                axis_x: Color32::from_rgb(220, 38, 38),
-                axis_y: Color32::from_rgb(22, 163, 74),
-                hud_bg: Color32::from_rgba_unmultiplied(255, 255, 255, 235),
-                hud_border: Color32::from_rgb(194, 203, 219),
-                scrim: Color32::from_rgba_unmultiplied(15, 23, 42, 115),
-                layer_tag: Color32::from_rgb(37, 99, 235),
-                group_tag: Color32::from_rgb(180, 83, 9),
-            },
-            Brightness::Light => Self {
-                dark: false,
-                panel_bg: Color32::from_rgb(247, 248, 252),
-                window_bg: Color32::from_rgb(255, 255, 255),
-                header_bg: Color32::from_rgb(241, 244, 249),
-                toolbar_bg: Color32::from_rgb(248, 250, 253),
-                card_bg: Color32::from_rgb(255, 255, 255),
-                card_stroke: Color32::from_rgb(220, 226, 236),
-                sub_surface_bg: Color32::from_rgb(241, 245, 249),
-                button_bg: Color32::from_rgb(238, 242, 249),
-                button_hover_bg: Color32::from_rgb(224, 231, 243),
-                divider: Color32::from_rgb(226, 232, 240),
-                text_primary: Color32::from_rgb(15, 23, 42),
-                text_secondary: Color32::from_rgb(71, 85, 105),
-                text_muted: Color32::from_rgb(100, 116, 139),
-                accent,
-                accent_soft,
-                on_accent,
-                success: Color32::from_rgb(5, 150, 105),
-                success_bg: Color32::from_rgb(209, 250, 229),
-                warning: Color32::from_rgb(180, 83, 9),
-                warning_bg: Color32::from_rgb(254, 243, 199),
-                danger: Color32::from_rgb(220, 38, 38),
-                danger_bg: Color32::from_rgb(254, 226, 226),
-                info: Color32::from_rgb(37, 99, 235),
-                canvas_bg: Color32::from_rgb(252, 253, 255),
-                grid_minor: Color32::from_rgb(238, 242, 248),
-                grid_major: Color32::from_rgb(216, 224, 236),
-                path_active: accent,
-                path_inactive: Color32::from_rgb(148, 163, 184),
-                weeding_box,
-                origin_color: Color32::from_rgb(220, 38, 38),
-                axis_x: Color32::from_rgb(220, 38, 38),
-                axis_y: Color32::from_rgb(22, 163, 74),
-                hud_bg: Color32::from_rgba_unmultiplied(255, 255, 255, 240),
-                hud_border: Color32::from_rgb(208, 216, 229),
-                scrim: Color32::from_rgba_unmultiplied(15, 23, 42, 100),
-                layer_tag: Color32::from_rgb(37, 99, 235),
-                group_tag: Color32::from_rgb(180, 83, 9),
-            },
+        Self {
+            panel_bg: Color32::from_rgb(26, 29, 38),
+            window_bg: Color32::from_rgb(32, 36, 48),
+            header_bg: Color32::from_rgb(21, 24, 32),
+            toolbar_bg: Color32::from_rgb(28, 32, 42),
+            card_bg: Color32::from_rgb(35, 39, 52),
+            card_stroke: Color32::from_rgb(54, 60, 78),
+            sub_surface_bg: Color32::from_rgb(20, 23, 31),
+            button_bg: Color32::from_rgb(46, 52, 69),
+            button_hover_bg: Color32::from_rgb(58, 66, 88),
+            divider: Color32::from_rgb(48, 54, 70),
+            text_primary: Color32::from_rgb(240, 244, 252),
+            text_secondary: Color32::from_rgb(180, 190, 210),
+            text_muted: Color32::from_rgb(134, 145, 168),
+            accent,
+            accent_soft,
+            on_accent,
+            success: Color32::from_rgb(52, 211, 153),
+            success_bg: Color32::from_rgb(20, 54, 42),
+            warning: Color32::from_rgb(251, 191, 36),
+            warning_bg: Color32::from_rgb(58, 44, 20),
+            danger: Color32::from_rgb(248, 113, 113),
+            danger_bg: Color32::from_rgb(62, 24, 28),
+            info: Color32::from_rgb(96, 165, 250),
+            canvas_bg: Color32::from_rgb(20, 22, 30),
+            grid_minor: Color32::from_rgb(31, 35, 48),
+            grid_major: Color32::from_rgb(48, 54, 72),
+            path_active: accent,
+            path_inactive: Color32::from_rgb(84, 92, 114),
+            weeding_box,
+            origin_color: Color32::from_rgb(239, 68, 68),
+            axis_x: Color32::from_rgb(248, 113, 113),
+            axis_y: Color32::from_rgb(74, 222, 128),
+            hud_bg: Color32::from_rgba_unmultiplied(24, 27, 36, 228),
+            hud_border: Color32::from_rgb(56, 63, 84),
+            scrim: Color32::from_rgba_unmultiplied(8, 10, 15, 170),
+            layer_tag: Color32::from_rgb(96, 165, 250),
+            group_tag: Color32::from_rgb(251, 191, 36),
         }
     }
 }
@@ -492,6 +263,7 @@ const MM_PER_INCH: f64 = 25.4;
 #[cfg(test)]
 const EMBEDDED_JAI_GANESH_SVG: &str = include_str!("../samples/jai_ganesh.svg");
 
+#[cfg(test)]
 const EMBEDDED_TEST_CUT_SVG: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 30 30" width="30mm" height="30mm">
   <!-- Outer calibration square (20mm x 20mm) -->
   <rect x="5" y="5" width="20" height="20" fill="none" stroke="black" stroke-width="0.5"/>
@@ -499,6 +271,7 @@ const EMBEDDED_TEST_CUT_SVG: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" v
   <circle cx="15" cy="15" r="7" fill="none" stroke="black" stroke-width="0.5"/>
 </svg>"#;
 
+#[cfg(test)]
 const EMBEDDED_AXIS_TEST_SVG: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" width="75mm" height="50mm" viewBox="0 0 75 50">
   <!-- Origin crosshair at (5, 5) -->
   <line x1="2" y1="5" x2="8" y2="5" stroke="black" stroke-width="0.5"/>
@@ -675,7 +448,7 @@ fn spawn_serial_worker(
                         &resp_tx,
                         &repaint_ctx,
                     ) {
-                        match dev.send_hpgl_logged(&cmd, &mut |chunk| {
+                        match dev.send_hpgl_logged(&cmd, 1, &mut |chunk| {
                             send_serial_response(
                                 &resp_tx,
                                 &repaint_ctx,
@@ -759,19 +532,17 @@ fn spawn_serial_worker(
                             }
                         });
 
+                        let mut on_tx_log = |chunk: &str| {
+                            let _ = resp_tx.send(SerialResponse::Log(format!("[TX] {}", chunk)));
+                        };
                         let res = dev.send_hpgl_cancellable_paced_logged(
                             &hpgl,
                             Some(&abort_flag),
                             Some(&progress),
                             machine_speed_mms,
                             extra_curve_delay_ms,
-                            &mut |chunk| {
-                                send_serial_response(
-                                    &resp_tx,
-                                    &repaint_ctx,
-                                    SerialResponse::Log(format!("[TX] {}", chunk)),
-                                );
-                            },
+                            1,
+                            &mut on_tx_log,
                         );
                         done_flag.store(true, Ordering::SeqCst);
                         let _ = monitor.join();
@@ -1021,11 +792,11 @@ pub struct RedsailGuiApp {
     file_picker_rx: Receiver<Vec<PathBuf>>,
     blade_offset: f64,
     flatten_tolerance: f64,
+    panel_speed_mms: u32,
     machine_speed_mms: u32,
     auto_speed_by_cut_length: bool,
     curve_delay_ms: u32,
     max_cut_width: f64,
-    min_feature: f64,
 
     // Media sheet definition & 2D nesting state ("SHEET SIZE" section).
     sheet_preset: SheetPreset,
@@ -1104,10 +875,7 @@ pub struct RedsailGuiApp {
     pub target_move_x: f64,
     pub target_move_y: f64,
 
-    // Interface theme — four brightness levels, six accent colors.
-    ui_brightness: Brightness,
-    ui_accent: Accent,
-    applied_theme: Option<(Brightness, Accent)>,
+    theme_applied: bool,
     fonts_loaded: bool,
 
     // Screen mode — how much chrome shows around the canvas.
@@ -1548,11 +1316,11 @@ impl Default for RedsailGuiApp {
             file_picker_rx,
             blade_offset: 0.0,
             flatten_tolerance: 0.025,
-            machine_speed_mms: 25,
+            panel_speed_mms: 150,
+            machine_speed_mms: 90,
             auto_speed_by_cut_length: true,
             curve_delay_ms: 0,
             max_cut_width: 600.0,
-            min_feature: 0.5,
             sheet_preset: SheetPreset::Square12,
             sheet_width_mm: 304.8,
             sheet_height_mm: 304.8,
@@ -1630,9 +1398,7 @@ impl Default for RedsailGuiApp {
             pos_active_only: true,
             target_move_x: 0.0,
             target_move_y: 0.0,
-            ui_brightness: Brightness::default(),
-            ui_accent: Accent::default(),
-            applied_theme: None,
+            theme_applied: false,
             fonts_loaded: false,
             screen_mode: ScreenMode::default(),
             confirm_action: None,
@@ -1674,6 +1440,19 @@ impl RedsailGuiApp {
             }
         }
         total_len
+    }
+
+    /// Count total segments (consecutive point pairs) across all active paths.
+    /// Used to compute curve density (segments per mm) for smarter auto-pacing.
+    fn total_segment_count(output: &TransformedOutput) -> usize {
+        let mut count = 0;
+        for path in &output.active_paths {
+            count += path.len().saturating_sub(1);
+        }
+        if let Some(wbox) = &output.weeding_box {
+            count += wbox.len().saturating_sub(1);
+        }
+        count
     }
 
     fn sync_doc_nest_opts(&mut self) {
@@ -2277,23 +2056,61 @@ impl RedsailGuiApp {
         }
     }
 
+    const PANEL_SPEED_MIN_MMS: u32 = 25;
+    const PANEL_SPEED_MAX_MMS: u32 = 400;
     const AUTO_PACING_MIN_MMS: u32 = 25;
-    const AUTO_PACING_MAX_MMS: u32 = 50;
     const AUTO_PACING_THRESHOLD_MM: f64 = 1000.0;
 
-    /// Select app serial pacing from total cut length:
-    /// `<= 1000 mm` uses `25 mm/s`, and `> 1000 mm` uses `50 mm/s`.
-    fn auto_app_pacing_for_length(total_cut_length_mm: f64) -> u32 {
-        if total_cut_length_mm <= Self::AUTO_PACING_THRESHOLD_MM {
-            Self::AUTO_PACING_MIN_MMS
+    /// Maximum safe open-loop PC pacing speed (65% of panel speed, capped at 90 mm/s)
+    /// so the cutter always drains its 64-byte RX buffer faster than the PC sends.
+    fn max_app_pacing_for_panel(panel_speed_mms: u32) -> u32 {
+        let p = panel_speed_mms.clamp(Self::PANEL_SPEED_MIN_MMS, Self::PANEL_SPEED_MAX_MMS) as f64;
+        (p * 0.65)
+            .round()
+            .clamp(Self::AUTO_PACING_MIN_MMS as f64, 90.0) as u32
+    }
+
+    /// Select app serial pacing from Redsail panel speed, cut length, AND curve density (segments/mm).
+    ///
+    /// Small art (<= 1000 mm): 60% of panel (simple, max 90) / 45% of panel (dense curves).
+    /// Big art (> 1000 mm): 45% of panel (simple, max 75) / 30% of panel (dense curves).
+    /// Short chords on big jobs are further protected in `device.rs` (`<= 40 mm/s`, `>= 12 ms`),
+    /// while long straight segments flow cleanly up to the big-job speed limit.
+    fn auto_app_pacing_for_panel(
+        panel_speed_mms: u32,
+        total_cut_length_mm: f64,
+        segment_count: usize,
+    ) -> u32 {
+        let p = panel_speed_mms.clamp(Self::PANEL_SPEED_MIN_MMS, Self::PANEL_SPEED_MAX_MMS) as f64;
+        let density = if total_cut_length_mm > 0.0 {
+            segment_count as f64 / total_cut_length_mm
         } else {
-            Self::AUTO_PACING_MAX_MMS
-        }
+            0.0
+        };
+        const DENSE_THRESHOLD: f64 = 5.0; // segments per mm
+
+        let is_big = total_cut_length_mm > Self::AUTO_PACING_THRESHOLD_MM;
+        let (factor, big_cap) = if !is_big {
+            if density > DENSE_THRESHOLD {
+                (0.45, 90.0) // small & curvy
+            } else {
+                (0.60, 90.0) // small & simple
+            }
+        } else if density > DENSE_THRESHOLD {
+            (0.30, 75.0) // big & curvy — smooth corners, buffer safe
+        } else {
+            (0.45, 75.0) // big & simple — avoids RX overflow on long 200+ mm runs
+        };
+
+        let min_floor = Self::AUTO_PACING_MIN_MMS.min(panel_speed_mms.max(1));
+        let max_safe = Self::max_app_pacing_for_panel(panel_speed_mms).min(big_cap as u32);
+        ((p * factor).round() as u32).clamp(min_floor, max_safe.max(min_floor))
     }
 
     fn effective_app_pacing_mms(&self) -> u32 {
+        let max_safe = Self::max_app_pacing_for_panel(self.panel_speed_mms);
         self.machine_speed_mms
-            .clamp(Self::AUTO_PACING_MIN_MMS, Self::AUTO_PACING_MAX_MMS)
+            .clamp(Self::AUTO_PACING_MIN_MMS, max_safe)
     }
 
     /// Compute both canvas (WYSIWYG) and machine (hardware-calibrated) transforms if dirty.
@@ -2307,7 +2124,9 @@ impl RedsailGuiApp {
             );
             if self.auto_speed_by_cut_length {
                 let len_mm = Self::total_cut_length_mm(&machine);
-                self.machine_speed_mms = Self::auto_app_pacing_for_length(len_mm);
+                let seg_count = Self::total_segment_count(&machine);
+                self.machine_speed_mms =
+                    Self::auto_app_pacing_for_panel(self.panel_speed_mms, len_mm, seg_count);
             } else {
                 self.machine_speed_mms = self.effective_app_pacing_mms();
             }
@@ -2565,10 +2384,11 @@ impl RedsailGuiApp {
             return Err(empty_err.to_string());
         }
 
-        // Impossible-cut prevention: validate plotter max width and min feature size.
+        // Impossible-cut prevention: validate plotter max carriage width and coordinate sanity.
         let limits = cut_validation::CutLimits {
             max_cut_width_mm: Some(self.max_cut_width),
             max_cut_length_mm: None, // feed length unlimited
+            swap_xy: self.machine_swap_xy,
         };
         cut_validation::validate_cut_limits(
             &output.active_paths,
@@ -2628,57 +2448,6 @@ impl RedsailGuiApp {
         }
 
         Ok((builder.finish(), total_points))
-    }
-
-    fn build_isolated_svg_hpgl(
-        &self,
-        svg: &str,
-        label: &str,
-    ) -> Result<(String, usize), String> {
-        let mut doc = parse_svg(svg, self.flatten_tolerance)
-            .map_err(|e| format!("Failed to parse SVG '{}': {}", label, e))?;
-        doc.filename = label.to_string();
-        let output = self.compute_transform_for_docs(
-            &[doc],
-            Some((1.0, 1.0)),
-            self.machine_flip_x,
-            self.machine_flip_y,
-            self.machine_swap_xy,
-        );
-        self.generate_hpgl_from_output(&output, "Test pattern contains no cuttable paths.")
-    }
-
-    fn run_embedded_test_pattern(&mut self, svg: &str, label: &str, message: &str) {
-        if self.is_cutting {
-            self.log("[Warning] A cut job is already in progress.".to_string());
-            return;
-        }
-        if self.selected_port.is_empty() {
-            self.log("[Error] No serial port selected!".to_string());
-            return;
-        }
-
-        match self.build_isolated_svg_hpgl(svg, label) {
-            Ok((hpgl, pts)) => {
-                self.log(message.to_string());
-                self.log(format!(
-                    "Generated test HP-GL: {} bytes, {} cutter points.",
-                    hpgl.len(),
-                    pts
-                ));
-                let pacing_mms = self.effective_app_pacing_mms();
-                self.dispatch_hpgl_job(hpgl, pacing_mms, false);
-            }
-            Err(e) => self.log(format!("[Error] {}", e)),
-        }
-    }
-
-    fn execute_test_pattern(&mut self) {
-        self.run_embedded_test_pattern(
-            EMBEDDED_TEST_CUT_SVG,
-            "test_cut.svg",
-            "Cutting Test Pattern (with blade compensation & safe background streaming)...",
-        );
     }
 
     fn build_test_box_hpgl(output: &TransformedOutput) -> Result<TestBoxPlan, String> {
@@ -2762,7 +2531,12 @@ impl RedsailGuiApp {
         })
     }
 
-    fn dispatch_hpgl_job(&mut self, hpgl: String, pacing_mms: u32, mark_sheet_done: bool) {
+    fn dispatch_hpgl_job(
+        &mut self,
+        hpgl: String,
+        pacing_mms: u32,
+        mark_sheet_done: bool,
+    ) {
         self.cut_progress_bytes = 0;
         self.cut_total_bytes = hpgl.len();
         self.is_cutting = true;
@@ -2794,10 +2568,11 @@ impl RedsailGuiApp {
             return;
         }
 
-        // Impossible-cut prevention: validate plotter max width and min feature size.
+        // Impossible-cut prevention: validate plotter max carriage width and coordinate sanity.
         let limits = cut_validation::CutLimits {
             max_cut_width_mm: Some(self.max_cut_width),
             max_cut_length_mm: None, // feed length unlimited
+            swap_xy: self.machine_swap_xy,
         };
         if let Err(e) = cut_validation::validate_cut_limits(
             &output.active_paths,
@@ -2826,14 +2601,6 @@ impl RedsailGuiApp {
         self.dispatch_hpgl_job(plan.hpgl, pacing_mms, false);
     }
 
-    fn execute_axis_test_pattern(&mut self) {
-        self.run_embedded_test_pattern(
-            EMBEDDED_AXIS_TEST_SVG,
-            "axis_test.svg",
-            "Cutting Axis Test Pattern (aligned with visual canvas preview)...",
-        );
-    }
-
     fn cancel_cut(&mut self) {
         self.abort_flag.store(true, Ordering::SeqCst);
         let _ = self.cmd_tx.send(SerialCommand::EmergencyHalt);
@@ -2853,7 +2620,46 @@ impl RedsailGuiApp {
                     hpgl.len(),
                     pts
                 ));
+
+                // Log HP-GL preview to the Serial Console for inspection
+                let preview_cmds = hpgl.split(';').filter(|s| !s.trim().is_empty()).count();
+                self.log(format!(
+                    "[HP-GL] Preview: {} cmds ({} B)",
+                    preview_cmds,
+                    hpgl.len()
+                ));
+                const MAX_PREVIEW_LINES: usize = 100;
+                let mut line_buf = String::new();
+                let mut logged_lines = 0usize;
+                let mut total_cmds_logged = 0usize;
+                for cmd in hpgl.split(';').map(str::trim).filter(|s| !s.is_empty()) {
+                    if logged_lines >= MAX_PREVIEW_LINES {
+                        break;
+                    }
+                    if !line_buf.is_empty() && line_buf.len() + cmd.len() + 1 > 96 {
+                        self.log(format!("[HP-GL] {}", line_buf));
+                        line_buf.clear();
+                        logged_lines += 1;
+                        if logged_lines >= MAX_PREVIEW_LINES {
+                            break;
+                        }
+                    }
+                    line_buf.push_str(cmd);
+                    line_buf.push(';');
+                    total_cmds_logged += 1;
+                }
+                if !line_buf.is_empty() && logged_lines < MAX_PREVIEW_LINES {
+                    self.log(format!("[HP-GL] {}", line_buf));
+                }
+                if total_cmds_logged < preview_cmds {
+                    self.log(format!(
+                        "[HP-GL] ... ({} more commands omitted)",
+                        preview_cmds - total_cmds_logged
+                    ));
+                }
+
                 if dry_run {
+                    self.show_console_log = true;
                     self.log("[DRY RUN] Simulation successful. Ready to cut.".to_string());
                     return;
                 }
@@ -2864,13 +2670,23 @@ impl RedsailGuiApp {
                 }
 
                 let pacing_mms = self.effective_app_pacing_mms();
+                let cut_len_mm = self
+                    .machine_cache
+                    .as_ref()
+                    .map(Self::total_cut_length_mm)
+                    .unwrap_or(0.0);
+                let est_seconds = (cut_len_mm / (pacing_mms.max(1) as f64)) as u64;
+                let est_min = est_seconds / 60;
+                let est_sec = est_seconds % 60;
                 self.log(format!(
-                    "Starting cut job on {} at {} baud (Flow: {} · App pacing: {} mm/s [25–50] · Set Redsail panel >= {} mm/s, e.g. 100 mm/s)...",
+                    "Starting cut job on {} at {} baud (Flow: {} · Panel: {} mm/s · App pacing: {} mm/s · Est. Time: {}:{:02})...",
                     self.selected_port,
                     self.baud,
                     self.flow_mode,
+                    self.panel_speed_mms,
                     pacing_mms,
-                    pacing_mms.max(100)
+                    est_min,
+                    est_sec
                 ));
 
                 self.dispatch_hpgl_job(hpgl, pacing_mms, true);
@@ -3013,14 +2829,6 @@ impl RedsailGuiApp {
             return;
         }
         self.send_raw_command("PU;", "Pen/Blade Up");
-    }
-
-    fn pen_tap(&mut self) {
-        if self.is_cutting {
-            self.log("[Blocked] Cannot tap pen while a cut job is in progress.".to_string());
-            return;
-        }
-        self.send_raw_command("PD;PU;", "Pen/Blade Tap Test");
     }
 
     fn machine_reset(&mut self) {
@@ -3240,6 +3048,7 @@ impl RedsailGuiApp {
         let modal_w = (screen_rect.width() - 32.0).clamp(320.0, 460.0);
         let modal_h = (screen_rect.height() - 48.0).clamp(320.0, 560.0);
         egui::Window::new("Developer Tools")
+            .order(egui::Order::Foreground)
             .collapsible(false)
             .resizable(false)
             .title_bar(false)
@@ -3512,17 +3321,6 @@ impl RedsailGuiApp {
                             {
                                 self.transform_dirty = true;
                             }
-
-                            if ui
-                                .add(
-                                    egui::Slider::new(&mut self.min_feature, 0.0..=5.0)
-                                        .step_by(0.05)
-                                        .text("Min Feature (mm)"),
-                                )
-                                .changed()
-                            {
-                                self.transform_dirty = true;
-                            }
                         });
 
                         ui.add_space(6.0);
@@ -3581,14 +3379,7 @@ impl RedsailGuiApp {
 
                             ui.add_space(5.0);
                             ui.horizontal(|ui| {
-                                let w = ((ui.available_width() - 12.0) / 3.0).max(35.0);
-                                if ui
-                                    .add_sized([w, 26.0], egui::Button::new("Tap"))
-                                    .on_hover_text("Quickly touch blade down and lift")
-                                    .clicked()
-                                {
-                                    self.pen_tap();
-                                }
+                                let w = ((ui.available_width() - 6.0) / 2.0).max(60.0);
                                 if ui
                                     .add_sized([w, 26.0], egui::Button::new("Drop"))
                                     .on_hover_text("Lower blade/pen")
@@ -3602,39 +3393,6 @@ impl RedsailGuiApp {
                                     .clicked()
                                 {
                                     self.pen_lift();
-                                }
-                            });
-
-                            ui.add_space(5.0);
-                            ui.horizontal(|ui| {
-                                let w = ((ui.available_width() - 6.0) / 2.0).max(60.0);
-                                if ui
-                                    .add_sized(
-                                        [w, 26.0],
-                                        egui::Button::new(format!(
-                                            "{} Test Pattern",
-                                            icons::SCISSORS
-                                        )),
-                                    )
-                                    .on_hover_text("Cut the calibration square & circle test pattern")
-                                    .clicked()
-                                {
-                                    self.execute_test_pattern();
-                                }
-                                if ui
-                                    .add_sized(
-                                        [w, 26.0],
-                                        egui::Button::new(format!(
-                                            "{} Axis Test Pattern",
-                                            icons::COMPASS
-                                        )),
-                                    )
-                                    .on_hover_text(
-                                        "Cut test pattern with X/Y directional indicators",
-                                    )
-                                    .clicked()
-                                {
-                                    self.execute_axis_test_pattern();
                                 }
                             });
 
@@ -3754,6 +3512,8 @@ impl RedsailGuiApp {
                                     palette.success
                                 } else if line.starts_with("[TX]") {
                                     palette.text_primary
+                                } else if line.starts_with("[HP-GL]") {
+                                    palette.accent
                                 } else if line.starts_with("[Machine]")
                                     || line.starts_with("[DRY RUN]")
                                 {
@@ -3824,11 +3584,17 @@ impl RedsailGuiApp {
                             self.ensure_transform_computed();
                             RedsailGuiApp::total_cut_length_mm(self.machine_cache.as_ref().unwrap())
                         };
+                        let est_seconds = (cut_dist / (self.machine_speed_mms.max(1) as f64)) as u64;
+                        let est_min = est_seconds / 60;
+                        let est_sec = est_seconds % 60;
                         ui.label(
-                            egui::RichText::new(format!("Cut Length: {:.1} mm", cut_dist))
-                                .monospace()
-                                .size(11.0)
-                                .color(palette.accent),
+                            egui::RichText::new(format!(
+                                "Cut Length: {:.1} mm · Est. Time: {}:{:02}",
+                                cut_dist, est_min, est_sec
+                            ))
+                            .monospace()
+                            .size(11.0)
+                            .color(palette.accent),
                         );
                     });
                 });
@@ -5021,10 +4787,18 @@ impl RedsailGuiApp {
             });
 
             ui.add_space(5.0);
+            let cut_len_mm = self
+                .machine_cache
+                .as_ref()
+                .map(Self::total_cut_length_mm)
+                .unwrap_or(0.0);
+            let est_seconds = (cut_len_mm / (self.machine_speed_mms.max(1) as f64)) as u64;
+            let est_min = est_seconds / 60;
+            let est_sec = est_seconds % 60;
             ui.label(
                 egui::RichText::new(format!(
-                    "Pacing {} mm/s · blade {:.2} mm · tol {:.3} mm",
-                    self.machine_speed_mms, self.blade_offset, self.flatten_tolerance
+                    "Panel {} · Pacing {} mm/s · blade {:.2} mm · tol {:.3} mm · Est. {}:{:02}",
+                    self.panel_speed_mms, self.machine_speed_mms, self.blade_offset, self.flatten_tolerance, est_min, est_sec
                 ))
                 .monospace()
                 .size(9.5)
@@ -5079,13 +4853,48 @@ impl RedsailGuiApp {
                 ));
             }
 
+            if ui
+                .add(
+                    egui::Slider::new(
+                        &mut self.panel_speed_mms,
+                        Self::PANEL_SPEED_MIN_MMS..=Self::PANEL_SPEED_MAX_MMS,
+                    )
+                    .step_by(5.0)
+                    .text("Panel Speed (mm/s)"),
+                )
+                .on_hover_text("Enter the speed shown on your Redsail front panel (e.g. 100 or 150 mm/s). App pacing scales safely below this so big 200+ mm jobs stay smooth without overflowing the 64-byte RX buffer.")
+                .changed()
+            {
+                let len_mm = self
+                    .machine_cache
+                    .as_ref()
+                    .map(Self::total_cut_length_mm)
+                    .unwrap_or(0.0);
+                let seg_count = self
+                    .machine_cache
+                    .as_ref()
+                    .map(Self::total_segment_count)
+                    .unwrap_or(0);
+                if self.auto_speed_by_cut_length {
+                    self.machine_speed_mms =
+                        Self::auto_app_pacing_for_panel(self.panel_speed_mms, len_mm, seg_count);
+                } else {
+                    self.machine_speed_mms = self.effective_app_pacing_mms();
+                }
+            }
+
+            let max_safe_pacing = Self::max_app_pacing_for_panel(self.panel_speed_mms);
             if dot_checkbox(
                 ui,
                 palette,
                 &mut self.auto_speed_by_cut_length,
-                "Auto Pacing by Cut Length (25–50 mm/s)",
+                &format!(
+                    "Auto Pacing ({}–{} mm/s)",
+                    Self::AUTO_PACING_MIN_MMS,
+                    max_safe_pacing
+                ),
             )
-            .on_hover_text("Sets app pacing to 25 mm/s when total cut length <= 1000 mm, and 50 mm/s when > 1000 mm.")
+            .on_hover_text("Auto scales serial pacing from Panel Speed, cut length, and curve density: small/simple 60% (max 90), small/curvy 45%, big/simple 45% (max 75), big/curvy 30%. Use 38400 baud for big art.")
             .changed()
                 && self.auto_speed_by_cut_length
             {
@@ -5094,23 +4903,32 @@ impl RedsailGuiApp {
                     .as_ref()
                     .map(Self::total_cut_length_mm)
                     .unwrap_or(0.0);
-                self.machine_speed_mms = Self::auto_app_pacing_for_length(len_mm);
+                let seg_count = self
+                    .machine_cache
+                    .as_ref()
+                    .map(Self::total_segment_count)
+                    .unwrap_or(0);
+                self.machine_speed_mms =
+                    Self::auto_app_pacing_for_panel(self.panel_speed_mms, len_mm, seg_count);
             }
 
-            if ui
-                .add(
-                    egui::Slider::new(
-                        &mut self.machine_speed_mms,
-                        Self::AUTO_PACING_MIN_MMS..=Self::AUTO_PACING_MAX_MMS,
+            let auto_enabled = self.auto_speed_by_cut_length;
+            ui.add_enabled_ui(!auto_enabled, |ui| {
+                if ui
+                    .add(
+                        egui::Slider::new(
+                            &mut self.machine_speed_mms,
+                            Self::AUTO_PACING_MIN_MMS..=max_safe_pacing,
+                        )
+                        .text("App Pacing (mm/s)"),
                     )
-                    .text("App Pacing (mm/s)"),
-                )
-                .on_hover_text("PC serial pacing speed strictly bounded to 25–50 mm/s. Dragging disables Auto mode.")
-                .changed()
-            {
-                self.auto_speed_by_cut_length = false;
-                self.machine_speed_mms = self.effective_app_pacing_mms();
-            }
+                    .on_hover_text("Manual PC serial pacing bounded below your Redsail Panel Speed. Dragging disables Auto mode.")
+                    .changed()
+                {
+                    self.auto_speed_by_cut_length = false;
+                    self.machine_speed_mms = self.effective_app_pacing_mms();
+                }
+            });
 
             ui.add_space(4.0);
             let cut_len_mm = self
@@ -5118,15 +4936,33 @@ impl RedsailGuiApp {
                 .as_ref()
                 .map(Self::total_cut_length_mm)
                 .unwrap_or(0.0);
+            let seg_count = self
+                .machine_cache
+                .as_ref()
+                .map(Self::total_segment_count)
+                .unwrap_or(0);
+            let density = if cut_len_mm > 0.0 {
+                seg_count as f64 / cut_len_mm
+            } else {
+                0.0
+            };
+            let est_seconds = (cut_len_mm / (self.machine_speed_mms.max(1) as f64)) as u64;
+            let est_min = est_seconds / 60;
+            let est_sec = est_seconds % 60;
+            let baud_tip = if cut_len_mm > 1000.0 {
+                " · For big art: use 38400 baud"
+            } else {
+                ""
+            };
             let speed_notice = if self.auto_speed_by_cut_length {
                 format!(
-                    "Auto pacing: {} mm/s for {:.1} mm cut length (min 25, max 50). Set Redsail panel to 100 mm/s before sending.",
-                    self.machine_speed_mms, cut_len_mm
+                    "Panel {} mm/s -> Auto pacing: {} mm/s for {:.1} mm cut ({:.1} seg/mm){}. Est. Time: {}:{:02}.",
+                    self.panel_speed_mms, self.machine_speed_mms, cut_len_mm, density, baud_tip, est_min, est_sec
                 )
             } else {
                 format!(
-                    "Manual app pacing: {} mm/s (limit 25–50). Set Redsail panel to 100 mm/s before CUT NOW / Send.",
-                    self.machine_speed_mms
+                    "Panel {} mm/s -> Manual pacing: {} mm/s (max safe {}). Est. Time: {}:{:02}.",
+                    self.panel_speed_mms, self.machine_speed_mms, max_safe_pacing, est_min, est_sec
                 )
             };
             ui.label(
@@ -5464,21 +5300,16 @@ impl eframe::App for RedsailGuiApp {
             install_fonts(ctx);
             self.fonts_loaded = true;
         }
-        if self.applied_theme != Some((self.ui_brightness, self.ui_accent)) {
-            setup_custom_theme(ctx, self.ui_brightness, self.ui_accent);
-            self.applied_theme = Some((self.ui_brightness, self.ui_accent));
+        if !self.theme_applied {
+            setup_custom_theme(ctx);
+            self.theme_applied = true;
         }
 
-        let palette = ThemePalette::from(self.ui_brightness, self.ui_accent);
+        let palette = ThemePalette::default_palette();
 
         self.handle_shortcuts(ctx);
 
-        // Screen mode: Normal shows all chrome; FullScreenMenu keeps header/status bar; FullScreen/Presentation hide chrome.
-        let show_bars = matches!(
-            self.screen_mode,
-            ScreenMode::Normal | ScreenMode::FullScreenMenu
-        );
-        let show_side_panels = self.screen_mode == ScreenMode::Normal;
+        let show_chrome = self.screen_mode == ScreenMode::Normal;
 
         // Handle drag-and-drop of multiple SVG files onto the window
         ctx.input(|i| {
@@ -5513,16 +5344,16 @@ impl eframe::App for RedsailGuiApp {
         // Ensure transform cache is computed before UI reads dimensions
         self.ensure_transform_computed();
 
-        if show_bars {
+        if show_chrome {
             self.render_header(ctx, &palette);
             self.render_status_bar(ctx, &palette);
         }
 
-        if show_side_panels && self.show_design_panel {
+        if show_chrome && self.show_design_panel {
             self.render_design_panel(ctx, &palette);
         }
 
-        if show_side_panels && self.show_machine_panel {
+        if show_chrome && self.show_machine_panel {
             self.render_machine_panel(ctx, &palette);
         }
 
@@ -5592,13 +5423,10 @@ impl RedsailGuiApp {
     }
 
     fn render_canvas_panel(&mut self, ctx: &egui::Context, palette: &ThemePalette) {
-        let presentation = self.screen_mode == ScreenMode::Presentation;
         egui::CentralPanel::default()
             .frame(egui::Frame::NONE.fill(palette.canvas_bg))
             .show(ctx, |ui| {
-                if !presentation {
-                    self.render_canvas_toolbar(ui, palette);
-                }
+                self.render_canvas_toolbar(ui, palette);
 
                 let (response, painter) =
                     ui.allocate_painter(ui.available_size(), egui::Sense::click_and_drag());
@@ -5767,7 +5595,7 @@ impl RedsailGuiApp {
                     }
                 };
 
-                if self.show_grid && !presentation {
+                if self.show_grid {
                     self.render_canvas_grid(&painter, canvas_rect, origin, effective_zoom, palette);
                 }
 
@@ -5989,7 +5817,7 @@ impl RedsailGuiApp {
                     );
                 }
 
-                if self.measure_mode && !presentation {
+                if self.measure_mode {
                     let primary_down = ctx.input(|i| i.pointer.primary_down());
                     let hover_pos = ctx.input(|i| i.pointer.hover_pos());
                     if response.hovered() {
@@ -6028,18 +5856,16 @@ impl RedsailGuiApp {
                     );
                 }
 
-                if !presentation {
-                    let weeding_dims = output
-                        .weeding_box
-                        .as_ref()
-                        .map(|wb| Self::bounds_size(std::slice::from_ref(wb)));
-                    self.render_canvas_huds(
-                        &painter,
-                        canvas_rect,
-                        weeding_dims,
-                        palette,
-                    );
-                }
+                let weeding_dims = output
+                    .weeding_box
+                    .as_ref()
+                    .map(|wb| Self::bounds_size(std::slice::from_ref(wb)));
+                self.render_canvas_huds(
+                    &painter,
+                    canvas_rect,
+                    weeding_dims,
+                    palette,
+                );
 
                 // Drag-and-drop hover highlight
                 let is_hovering_files = ctx.input(|i| !i.raw.hovered_files.is_empty());
@@ -6070,11 +5896,8 @@ impl RedsailGuiApp {
                     );
                 }
 
-                // Floating exit pill when full-screen or presentation mode hides chrome
-                if matches!(
-                    self.screen_mode,
-                    ScreenMode::FullScreen | ScreenMode::Presentation
-                ) {
+                // Floating exit pill when full-screen hides chrome
+                if self.screen_mode == ScreenMode::FullScreen {
                     egui::Area::new(egui::Id::new("exit_fullscreen_pill"))
                         .anchor(egui::Align2::RIGHT_TOP, Vec2::new(-16.0, 14.0))
                         .order(egui::Order::Foreground)
@@ -6640,7 +6463,6 @@ pub mod icons {
     pub const CARET_DOWN: &str = "\u{e136}";
     pub const CARET_RIGHT: &str = "\u{e13a}";
     pub const CHECK: &str = "\u{e182}";
-    pub const COMPASS: &str = "\u{e1c8}";
     pub const CROSSHAIR: &str = "\u{e1d6}";
     pub const EYE: &str = "\u{e220}";
     pub const EYE_SLASH: &str = "\u{e224}";
@@ -6656,7 +6478,6 @@ pub mod icons {
     pub const PLAY: &str = "\u{e3d0}";
     pub const PLUG: &str = "\u{e946}";
     pub const RULER: &str = "\u{e6b8}";
-    pub const SCISSORS: &str = "\u{eae0}";
     pub const SQUARE: &str = "\u{e45e}";
     pub const STACK: &str = "\u{e466}";
     pub const STOP: &str = "\u{e46c}";
@@ -6687,13 +6508,9 @@ fn install_fonts(ctx: &egui::Context) {
     ctx.set_fonts(fonts);
 }
 
-fn setup_custom_theme(ctx: &egui::Context, brightness: Brightness, accent: Accent) {
-    let palette = ThemePalette::from(brightness, accent);
-    let mut visuals = if palette.dark {
-        egui::Visuals::dark()
-    } else {
-        egui::Visuals::light()
-    };
+fn setup_custom_theme(ctx: &egui::Context) {
+    let palette = ThemePalette::default_palette();
+    let mut visuals = egui::Visuals::dark();
 
     visuals.panel_fill = palette.panel_bg;
     visuals.window_fill = palette.window_bg;
@@ -6783,7 +6600,7 @@ pub fn run_gui() -> Result<(), eframe::Error> {
         options,
         Box::new(move |cc| {
             install_fonts(&cc.egui_ctx);
-            setup_custom_theme(&cc.egui_ctx, Brightness::default(), Accent::default());
+            setup_custom_theme(&cc.egui_ctx);
 
             let app: Box<dyn eframe::App> = create_app(&cc.egui_ctx);
             Ok(app)
@@ -6803,43 +6620,29 @@ mod tests {
     }
 
     #[test]
-    fn test_palette_text_contrast_across_all_brightness_and_accents() {
-        for brightness in Brightness::ALL {
-            for accent in Accent::ALL {
-                let p = ThemePalette::from(brightness, accent);
-                assert!(
-                    contrast_ratio(p.text_primary, p.panel_bg) >= 4.5,
-                    "text_primary contrast too low for {:?}/{:?}",
-                    brightness,
-                    accent
-                );
-                assert!(
-                    contrast_ratio(p.text_primary, p.card_bg) >= 4.5,
-                    "card text_primary contrast too low for {:?}/{:?}",
-                    brightness,
-                    accent
-                );
-                assert!(
-                    contrast_ratio(p.on_accent, p.accent) >= 4.5,
-                    "on_accent contrast too low for {:?}/{:?}",
-                    brightness,
-                    accent
-                );
-            }
-        }
+    fn test_palette_text_contrast() {
+        let p = ThemePalette::default_palette();
+        assert!(
+            contrast_ratio(p.text_primary, p.panel_bg) >= 4.5,
+            "text_primary contrast too low"
+        );
+        assert!(
+            contrast_ratio(p.text_primary, p.card_bg) >= 4.5,
+            "card text_primary contrast too low"
+        );
+        assert!(
+            contrast_ratio(p.on_accent, p.accent) >= 4.5,
+            "on_accent contrast too low"
+        );
     }
 
     #[test]
     fn test_weeding_box_distinct_from_active_path() {
-        for brightness in Brightness::ALL {
-            for accent in Accent::ALL {
-                let p = ThemePalette::from(brightness, accent);
-                assert_ne!(
-                    p.weeding_box, p.path_active,
-                    "weeding_box must remain visually distinct from path_active"
-                );
-            }
-        }
+        let p = ThemePalette::default_palette();
+        assert_ne!(
+            p.weeding_box, p.path_active,
+            "weeding_box must remain visually distinct from path_active"
+        );
     }
 
     #[test]
@@ -7027,22 +6830,30 @@ mod tests {
     }
 
     #[test]
-    fn test_auto_app_pacing_scales_with_cut_length_and_clamps_25_to_50() {
-        assert_eq!(RedsailGuiApp::auto_app_pacing_for_length(0.0), 25);
-        assert_eq!(RedsailGuiApp::auto_app_pacing_for_length(500.0), 25);
-        assert_eq!(RedsailGuiApp::auto_app_pacing_for_length(1000.0), 25);
-        assert_eq!(RedsailGuiApp::auto_app_pacing_for_length(1000.1), 50);
-        assert_eq!(RedsailGuiApp::auto_app_pacing_for_length(5000.0), 50);
+    fn test_auto_app_pacing_scales_with_panel_speed_and_cut_length() {
+        // 100 mm/s panel: 60 / 45 small, 45 / 30 big
+        assert_eq!(RedsailGuiApp::auto_app_pacing_for_panel(100, 0.0, 0), 60);
+        assert_eq!(RedsailGuiApp::auto_app_pacing_for_panel(100, 500.0, 100), 60);
+        assert_eq!(RedsailGuiApp::auto_app_pacing_for_panel(100, 500.0, 3000), 45);
+        assert_eq!(RedsailGuiApp::auto_app_pacing_for_panel(100, 1000.1, 1000), 45);
+        assert_eq!(RedsailGuiApp::auto_app_pacing_for_panel(100, 5000.0, 30000), 30);
+
+        // 150 mm/s panel: 90 / 68 small, 68 / 45 big
+        assert_eq!(RedsailGuiApp::auto_app_pacing_for_panel(150, 500.0, 100), 90);
+        assert_eq!(RedsailGuiApp::auto_app_pacing_for_panel(150, 500.0, 3000), 68);
+        assert_eq!(RedsailGuiApp::auto_app_pacing_for_panel(150, 1000.1, 1000), 68);
+        assert_eq!(RedsailGuiApp::auto_app_pacing_for_panel(150, 5000.0, 30000), 45);
 
         let mut app = RedsailGuiApp::default();
+        assert_eq!(app.panel_speed_mms, 150);
         assert!(app.auto_speed_by_cut_length);
 
         app.add_svg_content(EMBEDDED_TEST_CUT_SVG, "test_cut.svg", None);
         app.ensure_transform_computed();
         assert_eq!(
             app.effective_app_pacing_mms(),
-            25,
-            "cut length <= 1000 mm should use 25 mm/s"
+            90,
+            "small cut length <= 1000 mm at 150 mm/s panel should use 90 mm/s"
         );
 
         app.clear_all_documents();
@@ -7051,10 +6862,11 @@ mod tests {
         app.custom_height_mm = app.orig_height_mm * 3.0;
         app.transform_dirty = true;
         app.ensure_transform_computed();
+        // JAI GANESH at 3x is big but simple (low segment density) -> 68 mm/s at 150 mm/s panel
         assert_eq!(
             app.effective_app_pacing_mms(),
-            50,
-            "scaled JAI GANESH (> 1000 mm cut length) should switch to 50 mm/s"
+            68,
+            "big simple cut at 150 mm/s panel should use 68 mm/s"
         );
     }
 
@@ -7117,28 +6929,6 @@ mod tests {
     }
 
     #[test]
-    fn test_isolated_test_pattern_preserves_docs_and_nesting() {
-        let mut app = RedsailGuiApp::default();
-        app.add_svg_content(EMBEDDED_JAI_GANESH_SVG, "jai_ganesh.svg", None);
-        let orig_w = app.orig_width_mm;
-        let orig_h = app.orig_height_mm;
-        app.sheet_width_mm = 200.0;
-        app.sheet_height_mm = 200.0;
-        app.doc_nest_opts[0].quantity = 2;
-        app.run_auto_nest();
-
-        let (hpgl, pts) = app
-            .build_isolated_svg_hpgl(EMBEDDED_TEST_CUT_SVG, "test_cut.svg")
-            .unwrap();
-        assert!(!hpgl.is_empty() && pts > 0);
-        assert_eq!(app.loaded_docs.len(), 1);
-        assert_eq!(app.doc_nest_opts.len(), 1);
-        assert!(app.nesting_active);
-        assert_eq!(app.orig_width_mm, orig_w);
-        assert_eq!(app.orig_height_mm, orig_h);
-    }
-
-    #[test]
     fn test_auto_nest_uses_fixed_0_and_applies_design_orientation() {
         let mut app = RedsailGuiApp::default();
         let rect_svg = r#"<svg xmlns="http://www.w3.org/2000/svg" width="40mm" height="10mm" viewBox="0 0 40 10"><path d="M 0 0 L 40 0 L 40 10 L 0 10 Z"/></svg>"#;
@@ -7159,5 +6949,22 @@ mod tests {
         assert_eq!(p90.rotation_deg, 0.0);
         assert!((p90.bounds_mm.2 - p90.bounds_mm.0 - 10.0).abs() < 1e-3);
         assert!((p90.bounds_mm.3 - p90.bounds_mm.1 - 40.0).abs() < 1e-3);
+    }
+
+    #[test]
+    fn test_dry_run_logs_hpgl_preview_to_console() {
+        let mut app = RedsailGuiApp::default();
+        app.add_svg_content(EMBEDDED_TEST_CUT_SVG, "test_cut.svg", None);
+        app.execute_cut(true);
+
+        assert!(app.show_console_log, "Dry Run should open Serial Console to show preview");
+        assert!(
+            app.status_log.iter().any(|l| l.starts_with("[HP-GL] Preview:")),
+            "expected [HP-GL] Preview summary line in console log"
+        );
+        assert!(
+            app.status_log.iter().any(|l| l.starts_with("[HP-GL] IN;PA;PU;")),
+            "expected HP-GL command lines in console log"
+        );
     }
 }
