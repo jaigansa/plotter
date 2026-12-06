@@ -98,19 +98,32 @@ impl BladeCompensator {
             }
         }
 
-        // Closed loop overcut: ensure knife closes and cuts the initial segment start
+        // Closed loop overcut: ensure knife closes and cuts the initial segment start.
+        // Only add the close overcut if the closing corner is sharp (angle between
+        // last segment and first segment exceeds the threshold). Smooth tangent
+        // closures don't need an overcut.
         let is_closed = n >= 3 && (points[0].x - points[n - 1].x).hypot(points[0].y - points[n - 1].y) < 0.2;
-        if is_closed && n >= 2 {
+        if is_closed && n >= 3 {
+            // Check angle between last segment (points[n-2] → points[0]) and first segment (points[0] → points[1])
+            let last_dx = points[0].x - points[n - 2].x;
+            let last_dy = points[0].y - points[n - 2].y;
+            let last_len = (last_dx * last_dx + last_dy * last_dy).sqrt();
             let start_dx = points[1].x - points[0].x;
             let start_dy = points[1].y - points[0].y;
             let start_len = (start_dx * start_dx + start_dy * start_dy).sqrt();
-            if start_len > 1e-6 {
+            if last_len > 1e-6 && start_len > 1e-6 {
+                let last_angle = last_dy.atan2(last_dx);
                 let start_angle = start_dy.atan2(start_dx);
-                let close_overcut = Point::new(
-                    points[0].x + self.offset * start_angle.cos(),
-                    points[0].y + self.offset * start_angle.sin(),
-                );
-                compensated.push(close_overcut);
+                let mut diff = start_angle - last_angle;
+                while diff > PI { diff -= 2.0 * PI; }
+                while diff < -PI { diff += 2.0 * PI; }
+                if diff.abs() > self.angle_threshold {
+                    let close_overcut = Point::new(
+                        points[0].x + self.offset * start_angle.cos(),
+                        points[0].y + self.offset * start_angle.sin(),
+                    );
+                    compensated.push(close_overcut);
+                }
             }
         }
 

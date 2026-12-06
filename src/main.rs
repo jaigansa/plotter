@@ -11,7 +11,7 @@ use std::path::PathBuf;
 
 use blade_offset::BladeCompensator;
 use device::{list_ports, FlowControlMode, RedsailDevice};
-use hpgl::{mm_to_plotter, HpglBuilder};
+use hpgl::{order_path_indices, simplify_curve_points, CurvePoint, HpglBuilder, DEFAULT_PLOTTER_SIMPLIFY_MM};
 use svg_parser::parse_svg;
 
 #[derive(Parser, Debug)]
@@ -36,7 +36,7 @@ enum Commands {
         #[arg(value_name = "FILE")]
         input: PathBuf,
 
-        /// Serial port path (e.g. /dev/ttyUSB0)
+        /// Serial port path (defaults to /dev/ttyUSB0)
         #[arg(short, long)]
         port: Option<String>,
 
@@ -57,7 +57,7 @@ enum Commands {
         blade_offset: f64,
 
         /// Curve flattening tolerance in mm (lower = smoother curves, more points)
-        #[arg(long, default_value_t = 0.05)]
+        #[arg(long, default_value_t = 0.025)]
         tolerance: f64,
 
         /// Scale factor applied to dimensions (1.0 = 100%)
@@ -111,6 +111,10 @@ enum Commands {
         /// Simulate the job without sending commands to hardware
         #[arg(long)]
         dry_run: bool,
+
+        /// Extra per-segment curve dwell in ms (0 = none, helps stepper FIFO through dense curves)
+        #[arg(long, default_value_t = 0)]
+        curve_delay_ms: u64,
     },
 
     /// Convert an SVG vector file directly into an HP-GL file (.plt / .hpgl)
@@ -136,7 +140,7 @@ enum Commands {
         blade_offset: f64,
 
         /// Curve flattening tolerance in mm
-        #[arg(long, default_value_t = 0.05)]
+        #[arg(long, default_value_t = 0.025)]
         tolerance: f64,
 
         /// Scale factor
@@ -194,8 +198,8 @@ enum Commands {
         #[arg(value_name = "HPGL_FILE")]
         input: PathBuf,
 
-        /// Serial port path (e.g. /dev/ttyUSB0)
-        #[arg(short, long)]
+        /// Serial port path
+        #[arg(short, long, default_value = "/dev/ttyUSB0")]
         port: String,
 
         /// Baud rate
@@ -236,8 +240,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         Some(Commands::Export {
             input,
             output,
-            speed,
-            force,
             blade_offset,
             tolerance,
             scale,
@@ -251,36 +253,18 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             no_weeding_box,
             weeding_margin,
             max_cut_width,
-            min_feature,
+            ..
         }) => {
-            // Resolve --no-* overrides: --no-* wins over the positive flag
-            let normalize_origin = if no_normalize_origin.is_some() {
-                false
-            } else {
-                normalize_origin
-            };
-            let flip_y = if no_flip_y.is_some() { false } else { flip_y };
-            let swap_xy = if no_swap_xy.is_some() { false } else { swap_xy };
-            let weeding_box = if no_weeding_box.is_some() { false } else { weeding_box };
-
-            println!("Reading SVG: {}", input.display());
-            if !input.is_file() {
-                return Err(format!("Input file not found or is not a regular file: {}", input.display()).into());
-            }
-            let svg_content = fs::read_to_string(&input)?;
-            let hpgl_data = generate_hpgl(
-                &svg_content,
-                speed,
-                force,
+            let hpgl_data = prepare_hpgl_from_cli(
+                &input,
                 blade_offset,
                 tolerance,
                 scale,
-                normalize_origin,
-                flip_y,
-                swap_xy,
+                normalize_origin && no_normalize_origin.is_none(),
+                flip_y && no_flip_y.is_none(),
+                swap_xy && no_swap_xy.is_none(),
                 max_cut_width,
-                min_feature,
-                weeding_box,
+                weeding_box && no_weeding_box.is_none(),
                 weeding_margin,
             )?;
 
@@ -292,10 +276,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             input,
             port,
             baud,
-            speed,
-            force,
             blade_offset,
             tolerance,
+            speed,
             scale,
             normalize_origin,
             no_normalize_origin,
@@ -307,38 +290,20 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             no_weeding_box,
             weeding_margin,
             max_cut_width,
-            min_feature,
             dry_run,
+            curve_delay_ms,
             ..
         }) => {
-            // Resolve --no-* overrides: --no-* wins over the positive flag
-            let normalize_origin = if no_normalize_origin.is_some() {
-                false
-            } else {
-                normalize_origin
-            };
-            let flip_y = if no_flip_y.is_some() { false } else { flip_y };
-            let swap_xy = if no_swap_xy.is_some() { false } else { swap_xy };
-            let weeding_box = if no_weeding_box.is_some() { false } else { weeding_box };
-
-            println!("Reading SVG: {}", input.display());
-            if !input.is_file() {
-                return Err(format!("Input file not found or is not a regular file: {}", input.display()).into());
-            }
-            let svg_content = fs::read_to_string(&input)?;
-            let hpgl_data = generate_hpgl(
-                &svg_content,
-                speed,
-                force,
+            let hpgl_data = prepare_hpgl_from_cli(
+                &input,
                 blade_offset,
                 tolerance,
                 scale,
-                normalize_origin,
-                flip_y,
-                swap_xy,
+                normalize_origin && no_normalize_origin.is_none(),
+                flip_y && no_flip_y.is_none(),
+                swap_xy && no_swap_xy.is_none(),
                 max_cut_width,
-                min_feature,
-                weeding_box,
+                weeding_box && no_weeding_box.is_none(),
                 weeding_margin,
             )?;
 
@@ -361,14 +326,18 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 Some(p) => p,
                 None => {
                     let ports = list_ports();
-                    let likely = ports.into_iter().find(|p| p.is_likely_cutter);
-                    match likely {
+                    let preferred = ports
+                        .iter()
+                        .find(|p| p.is_likely_cutter)
+                        .or_else(|| ports.iter().find(|p| p.name == "/dev/ttyUSB0"));
+                    match preferred {
                         Some(p) => {
                             println!("Auto-selected cutter port: {}", p.name);
-                            p.name
+                            p.name.clone()
                         }
                         None => {
-                            return Err("No serial port specified. Use --port /dev/ttyUSB0 or run 'redsail list-ports'.".into());
+                            println!("Using default serial port: /dev/ttyUSB0");
+                            "/dev/ttyUSB0".to_string()
                         }
                     }
                 }
@@ -377,8 +346,22 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             println!("Connecting to {} at {} baud (Paced Flow Control)...", target_port, baud);
             let mut device = RedsailDevice::open(&target_port, baud, FlowControlMode::None)?;
 
+            let machine_speed_mms = (speed as f64) * 10.0; // cm/s → mm/s
+            println!(
+                "Note: Set Redsail hardware panel speed to {} mm/s ({} cm/s) and blade force before sending.",
+                machine_speed_mms as u32, speed
+            );
             println!("Streaming cut job to cutter (with FIFO pacing)...");
-            device.send_hpgl(&hpgl_data)?;
+            let completed = device.send_hpgl_cancellable_paced(
+                &hpgl_data,
+                None,
+                None,
+                machine_speed_mms,
+                curve_delay_ms,
+            )?;
+            if !completed {
+                return Err("Cut job was aborted".into());
+            }
             println!("Cut completed successfully!");
         }
 
@@ -392,6 +375,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             println!("Connecting to {} at {} baud (Paced Flow Control)...", port, baud);
             let mut device = RedsailDevice::open(&port, baud, FlowControlMode::None)?;
 
+            println!(
+                "Note: Set Redsail hardware panel speed (>= 25 mm/s) and blade force before sending."
+            );
             println!("Sending {} bytes to cutter...", hpgl_data.len());
             device.send_hpgl(&hpgl_data)?;
             println!("Transmission complete!");
@@ -402,10 +388,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn generate_hpgl(
-    svg_content: &str,
-    _speed: u32,
-    _force: u32,
+fn prepare_hpgl_from_cli(
+    input: &PathBuf,
     blade_offset: f64,
     tolerance: f64,
     scale: f64,
@@ -413,7 +397,38 @@ fn generate_hpgl(
     flip_y: bool,
     swap_xy: bool,
     max_cut_width: f64,
-    _min_feature: f64,
+    weeding_box: bool,
+    weeding_margin: f64,
+) -> Result<String, Box<dyn std::error::Error>> {
+    println!("Reading SVG: {}", input.display());
+    if !input.is_file() {
+        return Err(format!("Input file not found or is not a regular file: {}", input.display()).into());
+    }
+    let svg_content = fs::read_to_string(input)?;
+    generate_hpgl(
+        &svg_content,
+        blade_offset,
+        tolerance,
+        scale,
+        normalize_origin,
+        flip_y,
+        swap_xy,
+        max_cut_width,
+        weeding_box,
+        weeding_margin,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn generate_hpgl(
+    svg_content: &str,
+    blade_offset: f64,
+    tolerance: f64,
+    scale: f64,
+    normalize_origin: bool,
+    flip_y: bool,
+    swap_xy: bool,
+    max_cut_width: f64,
     weeding_box: bool,
     weeding_margin: f64,
 ) -> Result<String, Box<dyn std::error::Error>> {
@@ -508,8 +523,8 @@ fn generate_hpgl(
         max_cut_length_mm: None,
     };
 
-    // Build weeding box for validation (mirrors what will be cut below)
-    let weeding_box_for_validation = if weeding_box && !transformed.is_empty() {
+    // Build weeding box once for both validation and cutting
+    let weeding_box_path = if weeding_box && !transformed.is_empty() {
         let wm = weeding_margin * scale;
         let bx0 = (t_min_x - wm).max(0.0);
         let by0 = (t_min_y - wm).max(0.0);
@@ -526,70 +541,61 @@ fn generate_hpgl(
         None
     };
 
-    if let Some(wbox) = &weeding_box_for_validation {
-        cut_validation::validate_cut_limits(&transformed, Some(wbox), &limits)?;
-    } else {
-        cut_validation::validate_cut_limits(&transformed, None, &limits)?;
-    }
+    cut_validation::validate_cut_limits(&transformed, weeding_box_path.as_ref(), &limits)?;
 
     let compensator = BladeCompensator::new(blade_offset);
     let mut builder = HpglBuilder::new();
     let mut total_points = 0;
 
-    // 1. Cut all design paths first
-    for path in &transformed {
-        let compensated = compensator.process_path(path);
+    let simplify_eps = tolerance.max(DEFAULT_PLOTTER_SIMPLIFY_MM);
+    let emit_path = |builder: &mut HpglBuilder, raw_path: &[kurbo::Point]| -> usize {
+        let raw_curve: Vec<CurvePoint> = raw_path
+            .iter()
+            .map(|pt| CurvePoint { x: pt.x, y: pt.y })
+            .collect();
+        let simplified: Vec<kurbo::Point> = simplify_curve_points(&raw_curve, simplify_eps)
+            .into_iter()
+            .map(|pt| kurbo::Point::new(pt.x, pt.y))
+            .collect();
+        let compensated = compensator.process_path(&simplified);
         if compensated.is_empty() {
-            continue;
+            return 0;
         }
+        let curve_pts: Vec<CurvePoint> = compensated
+            .iter()
+            .map(|pt| {
+                if swap_xy {
+                    // HP-GL PU{x},{y}: x=feed (SVG Y), y=carriage (SVG X).
+                    CurvePoint { x: pt.y, y: pt.x }
+                } else {
+                    CurvePoint { x: pt.x, y: pt.y }
+                }
+            })
+            .collect();
+        builder.cut_curve(&curve_pts);
+        compensated.len()
+    };
 
-        total_points += compensated.len();
-        let start = compensated[0];
+    // 1. Cut all design paths first in nearest-neighbor order to minimize inter-shape travel
+    let non_empty: Vec<&Vec<kurbo::Point>> = transformed.iter().filter(|p| !p.is_empty()).collect();
+    let to_plotter_pt = |pt: &kurbo::Point| {
         if swap_xy {
-            // HP-GL PU{x},{y}: x=feed (SVG Y), y=carriage (SVG X).
-            builder.pen_up(mm_to_plotter(start.y), mm_to_plotter(start.x));
-            for pt in &compensated[1..] {
-                builder.pen_down(mm_to_plotter(pt.y), mm_to_plotter(pt.x));
-            }
+            CurvePoint { x: pt.y, y: pt.x }
         } else {
-            builder.pen_up(mm_to_plotter(start.x), mm_to_plotter(start.y));
-            for pt in &compensated[1..] {
-                builder.pen_down(mm_to_plotter(pt.x), mm_to_plotter(pt.y));
-            }
+            CurvePoint { x: pt.x, y: pt.y }
         }
+    };
+    let endpoints: Vec<(CurvePoint, CurvePoint)> = non_empty
+        .iter()
+        .map(|p| (to_plotter_pt(p.first().unwrap()), to_plotter_pt(p.last().unwrap())))
+        .collect();
+    for idx in order_path_indices(&endpoints) {
+        total_points += emit_path(&mut builder, non_empty[idx]);
     }
 
     // 2. Cut weeding box last
-    if weeding_box && !transformed.is_empty() {
-        let wm = weeding_margin * scale;
-        let bx0 = (t_min_x - wm).max(0.0);
-        let by0 = (t_min_y - wm).max(0.0);
-        let bx1 = t_max_x + wm;
-        let by1 = t_max_y + wm;
-        let wbox = vec![
-            kurbo::Point::new(bx0, by0),
-            kurbo::Point::new(bx1, by0),
-            kurbo::Point::new(bx1, by1),
-            kurbo::Point::new(bx0, by1),
-            kurbo::Point::new(bx0, by0),
-        ];
-
-        let compensated_box = compensator.process_path(&wbox);
-        if !compensated_box.is_empty() {
-            total_points += compensated_box.len();
-            let start = compensated_box[0];
-            if swap_xy {
-                builder.pen_up(mm_to_plotter(start.y), mm_to_plotter(start.x));
-                for pt in &compensated_box[1..] {
-                    builder.pen_down(mm_to_plotter(pt.y), mm_to_plotter(pt.x));
-                }
-            } else {
-                builder.pen_up(mm_to_plotter(start.x), mm_to_plotter(start.y));
-                for pt in &compensated_box[1..] {
-                    builder.pen_down(mm_to_plotter(pt.x), mm_to_plotter(pt.y));
-                }
-            }
-        }
+    if let Some(wbox) = &weeding_box_path {
+        total_points += emit_path(&mut builder, wbox);
     }
 
     println!("Prepared {} compensated cutter points (including weeding box).", total_points);

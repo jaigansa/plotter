@@ -11,7 +11,10 @@ use std::time::Duration;
 use crate::blade_offset::BladeCompensator;
 use crate::cut_validation;
 use crate::device::{list_ports, DetectedPort, FlowControlMode, RedsailDevice};
-use crate::hpgl::{mm_to_plotter, HpglBuilder};
+use crate::hpgl::{
+    mm_to_plotter, order_path_indices, simplify_curve_points, CurvePoint, HpglBuilder,
+    DEFAULT_PLOTTER_SIMPLIFY_MM,
+};
 use crate::svg_parser::{parse_svg, SvgDocument, SvgGroupItem, SvgPathItem};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -145,7 +148,6 @@ impl Accent {
 
 /// Screen mode: how much of the chrome shows around the canvas.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-#[allow(dead_code)]
 pub enum ScreenMode {
     #[default]
     Normal,          // Full chrome: panels, header, status bar
@@ -541,6 +543,8 @@ impl MaterialPreset {
     }
 }
 
+const EMBEDDED_JAI_GANESH_SVG: &str = include_str!("../samples/jai_ganesh.svg");
+
 const EMBEDDED_TEST_CUT_SVG: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 30 30" width="30mm" height="30mm">
   <!-- Outer calibration square (20mm x 20mm) -->
   <rect x="5" y="5" width="20" height="20" fill="none" stroke="black" stroke-width="0.5"/>
@@ -583,8 +587,6 @@ pub struct TransformedOutput {
     pub active_paths: Vec<Vec<kurbo::Point>>,
     pub inactive_paths: Vec<Vec<kurbo::Point>>,
     pub weeding_box: Option<Vec<kurbo::Point>>,
-    #[allow(dead_code)]
-    pub active_bounds: (f64, f64, f64, f64),
 }
 
 struct TestBoxPlan {
@@ -721,7 +723,13 @@ fn spawn_serial_worker(
                         &resp_tx,
                         &repaint_ctx,
                     ) {
-                        match dev.send_hpgl(&cmd) {
+                        match dev.send_hpgl_logged(&cmd, &mut |chunk| {
+                            send_serial_response(
+                                &resp_tx,
+                                &repaint_ctx,
+                                SerialResponse::Log(format!("[TX] {}", chunk)),
+                            );
+                        }) {
                             Ok(_) => {
                                 send_serial_response(
                                     &resp_tx,
@@ -762,11 +770,15 @@ fn spawn_serial_worker(
                         let prog_clone = progress.clone();
                         let resp_clone = resp_tx.clone();
                         let flag_clone = abort_flag.clone();
+                        let done_flag = Arc::new(AtomicBool::new(false));
+                        let done_clone = done_flag.clone();
                         let ctx_clone = repaint_ctx.clone();
 
                         let monitor = std::thread::spawn(move || {
                             let mut last_sent = 0;
-                            while !flag_clone.load(Ordering::SeqCst) {
+                            while !flag_clone.load(Ordering::SeqCst)
+                                && !done_clone.load(Ordering::SeqCst)
+                            {
                                 let current = prog_clone.load(Ordering::SeqCst);
                                 if current != last_sent {
                                     last_sent = current;
@@ -786,13 +798,21 @@ fn spawn_serial_worker(
                             }
                         });
 
-                        let res = dev.send_hpgl_cancellable_paced(
+                        let res = dev.send_hpgl_cancellable_paced_logged(
                             &hpgl,
                             Some(&abort_flag),
                             Some(&progress),
                             machine_speed_mms,
                             extra_curve_delay_ms,
+                            &mut |chunk| {
+                                send_serial_response(
+                                    &resp_tx,
+                                    &repaint_ctx,
+                                    SerialResponse::Log(format!("[TX] {}", chunk)),
+                                );
+                            },
                         );
+                        done_flag.store(true, Ordering::SeqCst);
                         let _ = monitor.join();
 
                         match res {
@@ -966,16 +986,14 @@ pub struct RedsailGuiApp {
     #[cfg(feature = "eguidev")]
     #[allow(dead_code)]
     devmcp: DevMcp,
-    svg_path_input: String,
     loaded_docs: Vec<SvgDocument>,
     file_picker_tx: Sender<Vec<PathBuf>>,
     file_picker_rx: Receiver<Vec<PathBuf>>,
     selected_preset: MaterialPreset,
-    speed: u32,
-    force: u32,
     blade_offset: f64,
     flatten_tolerance: f64,
     machine_speed_mms: u32,
+    auto_speed_by_cut_length: bool,
     curve_delay_ms: u32,
     max_cut_width: f64,
     min_feature: f64,
@@ -1062,13 +1080,16 @@ enum ConfirmAction {
     EmergencyStop,
 }
 
+const DEFAULT_SERIAL_PORT: &str = "/dev/ttyUSB0";
+
 fn find_preferred_port(ports: &[DetectedPort]) -> String {
     ports
         .iter()
         .find(|p| p.is_likely_cutter)
+        .or_else(|| ports.iter().find(|p| p.name == DEFAULT_SERIAL_PORT))
         .or_else(|| ports.first())
         .map(|p| p.name.clone())
-        .unwrap_or_default()
+        .unwrap_or_else(|| DEFAULT_SERIAL_PORT.to_string())
 }
 
 /// Consistent card container for studio & machine panels.
@@ -1083,6 +1104,35 @@ fn panel_card<R>(
         .corner_radius(egui::CornerRadius::same(8))
         .inner_margin(egui::Margin::symmetric(10, 9))
         .show(ui, add_contents)
+}
+
+/// Compact directional arrow button for collapsing and expanding side panels.
+fn panel_arrow_button(
+    ui: &mut egui::Ui,
+    palette: &ThemePalette,
+    label: &str,
+    tooltip: &str,
+    min_size: Vec2,
+) -> bool {
+    let btn = egui::Button::new(
+        egui::RichText::new(label)
+            .size(11.5)
+            .strong()
+            .color(palette.text_secondary),
+    )
+    .fill(palette.sub_surface_bg)
+    .stroke(Stroke::new(1.0_f32, palette.card_stroke))
+    .corner_radius(egui::CornerRadius::same(6));
+    let response = ui.add_sized(min_size, btn).on_hover_text(tooltip);
+    if response.hovered() {
+        ui.painter().rect_stroke(
+            response.rect,
+            egui::CornerRadius::same(6),
+            Stroke::new(1.0_f32, palette.accent),
+            egui::StrokeKind::Inside,
+        );
+    }
+    response.clicked()
 }
 
 /// Checkbox that paints a crisp accent-filled indicator when checked.
@@ -1185,19 +1235,17 @@ impl Default for RedsailGuiApp {
             repaint_ctx.clone(),
         );
 
-        let mut app = Self {
+        let app = Self {
             #[cfg(feature = "eguidev")]
             devmcp: DevMcp::new(),
-            svg_path_input: String::new(),
             loaded_docs: Vec::new(),
             file_picker_tx,
             file_picker_rx,
             selected_preset: MaterialPreset::PenPlotter,
-            speed: 20,
-            force: 40,
             blade_offset: 0.0,
-            flatten_tolerance: 0.015,
+            flatten_tolerance: 0.025,
             machine_speed_mms: 25,
+            auto_speed_by_cut_length: true,
             curve_delay_ms: 0,
             max_cut_width: 600.0,
             min_feature: 0.5,
@@ -1270,7 +1318,6 @@ impl Default for RedsailGuiApp {
             transform_dirty: true,
         };
 
-        app.load_svg();
         app
     }
 }
@@ -1279,9 +1326,7 @@ impl Default for RedsailGuiApp {
 impl RedsailGuiApp {
     /// Create a new app with a pre-attached eguidev DevMcp handle.
     fn new(devmcp: DevMcp) -> Self {
-        let mut app = Self { devmcp, ..Self::default() };
-        app.load_svg();
-        app
+        Self { devmcp, ..Self::default() }
     }
 }
 
@@ -1514,12 +1559,6 @@ impl RedsailGuiApp {
             inactive_paths.push(pts);
         }
 
-        let active_bounds = if act_min_x <= act_max_x && act_min_y <= act_max_y {
-            (act_min_x, act_min_y, act_max_x, act_max_y)
-        } else {
-            (0.0, 0.0, 0.0, 0.0)
-        };
-
         let weeding_box = if self.add_weeding_box && !active_paths.is_empty() && act_min_x <= act_max_x {
             let wm = self.weeding_margin;
             let bx0 = (act_min_x - wm).max(0.0);
@@ -1541,8 +1580,26 @@ impl RedsailGuiApp {
             active_paths,
             inactive_paths,
             weeding_box,
-            active_bounds,
         }
+    }
+
+    const AUTO_PACING_MIN_MMS: u32 = 25;
+    const AUTO_PACING_MAX_MMS: u32 = 50;
+    const AUTO_PACING_THRESHOLD_MM: f64 = 1000.0;
+
+    /// Select app serial pacing from total cut length:
+    /// `<= 1000 mm` uses `25 mm/s`, and `> 1000 mm` uses `50 mm/s`.
+    fn auto_app_pacing_for_length(total_cut_length_mm: f64) -> u32 {
+        if total_cut_length_mm <= Self::AUTO_PACING_THRESHOLD_MM {
+            Self::AUTO_PACING_MIN_MMS
+        } else {
+            Self::AUTO_PACING_MAX_MMS
+        }
+    }
+
+    fn effective_app_pacing_mms(&self) -> u32 {
+        self.machine_speed_mms
+            .clamp(Self::AUTO_PACING_MIN_MMS, Self::AUTO_PACING_MAX_MMS)
     }
 
     /// Compute both canvas (WYSIWYG) and machine (hardware-calibrated) transforms if dirty.
@@ -1554,6 +1611,12 @@ impl RedsailGuiApp {
                 self.machine_flip_y,
                 self.machine_swap_xy,
             );
+            if self.auto_speed_by_cut_length {
+                let len_mm = Self::total_cut_length_mm(&machine);
+                self.machine_speed_mms = Self::auto_app_pacing_for_length(len_mm);
+            } else {
+                self.machine_speed_mms = self.effective_app_pacing_mms();
+            }
             self.canvas_cache = Some(canvas);
             self.machine_cache = Some(machine);
             self.transform_dirty = false;
@@ -1562,8 +1625,10 @@ impl RedsailGuiApp {
 
     fn log(&mut self, msg: String) {
         self.status_log.push(msg);
-        if self.status_log.len() > 30 {
-            self.status_log.remove(0);
+        const MAX_STATUS_LOG_LINES: usize = 1000;
+        if self.status_log.len() > MAX_STATUS_LOG_LINES {
+            let excess = self.status_log.len() - MAX_STATUS_LOG_LINES;
+            self.status_log.drain(..excess);
         }
     }
 
@@ -1679,7 +1744,6 @@ impl RedsailGuiApp {
                     .and_then(|p| p.file_name())
                     .map(|f| f.to_string_lossy().to_string())
                     .unwrap_or_else(|| label.to_string());
-                doc.filepath = path.map(|p| p.to_string_lossy().to_string());
                 let p_count = doc.total_paths();
                 self.log(format!("Added file '{}': {} vector paths extracted.", doc.filename, p_count));
                 self.loaded_docs.push(doc);
@@ -1764,32 +1828,6 @@ impl RedsailGuiApp {
         self.loaded_docs.iter().map(|d| d.selected_paths()).sum()
     }
 
-    fn load_svg(&mut self) {
-        let input = self.svg_path_input.trim();
-        if input.is_empty() {
-            return;
-        }
-        let path = PathBuf::from(input);
-
-        // Reject directories up front
-        if let Ok(metadata) = fs::metadata(&path)
-            && metadata.is_dir()
-        {
-            self.log(format!("File does not exist: '{}' is a directory", input));
-            return;
-        }
-
-        if path.exists() {
-            self.add_svg_from_path(&path);
-        } else if input == "test_cut.svg" {
-            self.add_svg_content(EMBEDDED_TEST_CUT_SVG, "test_cut.svg", None);
-        } else if input == "axis_test.svg" {
-            self.add_svg_content(EMBEDDED_AXIS_TEST_SVG, "axis_test.svg", None);
-        } else {
-            self.log(format!("File does not exist: {}", input));
-        }
-    }
-
 
     fn generate_current_hpgl(&mut self) -> Result<(String, usize), String> {
         self.ensure_transform_computed();
@@ -1813,53 +1851,65 @@ impl RedsailGuiApp {
         let mut builder = HpglBuilder::new();
         let mut total_points = 0;
 
-        // 1. Cut all active/selected design paths first
-        // Machine axis controls (flip_x/flip_y/swap_xy) already applied in compute_transform.
-        // Plotter X/Y swapped: HP-GL PU{x},{y} where x=feed, y=carriage.
-        for path in &output.active_paths {
-            if path.is_empty() {
-                continue;
-            }
-            let compensated = compensator.process_path(path);
+        let simplify_eps = self.flatten_tolerance.max(DEFAULT_PLOTTER_SIMPLIFY_MM);
+        let emit_path = |builder: &mut HpglBuilder, raw_path: &[kurbo::Point]| -> usize {
+            let raw_curve: Vec<CurvePoint> = raw_path
+                .iter()
+                .map(|pt| CurvePoint { x: pt.x, y: pt.y })
+                .collect();
+            let simplified: Vec<kurbo::Point> = simplify_curve_points(&raw_curve, simplify_eps)
+                .into_iter()
+                .map(|pt| kurbo::Point::new(pt.x, pt.y))
+                .collect();
+            let compensated = compensator.process_path(&simplified);
             if compensated.is_empty() {
-                continue;
+                return 0;
             }
-
-            total_points += compensated.len();
-            let start = compensated[0];
             // Machine axis controls (flip/swap) already applied in compute_transform.
             // Points are in plotter orientation: emit (x, y) directly, no second swap.
-            builder.pen_up(mm_to_plotter(start.x), mm_to_plotter(start.y));
-            for pt in &compensated[1..] {
-                builder.pen_down(mm_to_plotter(pt.x), mm_to_plotter(pt.y));
-            }
+            let curve_pts: Vec<CurvePoint> = compensated
+                .iter()
+                .map(|pt| CurvePoint { x: pt.x, y: pt.y })
+                .collect();
+            builder.cut_curve(&curve_pts);
+            compensated.len()
+        };
+
+        // 1. Cut all active/selected design paths first in nearest-neighbor order to minimize inter-shape travel
+        let non_empty: Vec<&Vec<kurbo::Point>> = output
+            .active_paths
+            .iter()
+            .filter(|p| !p.is_empty())
+            .collect();
+        let endpoints: Vec<(CurvePoint, CurvePoint)> = non_empty
+            .iter()
+            .map(|p| {
+                let s = p.first().unwrap();
+                let e = p.last().unwrap();
+                (CurvePoint { x: s.x, y: s.y }, CurvePoint { x: e.x, y: e.y })
+            })
+            .collect();
+        for idx in order_path_indices(&endpoints) {
+            total_points += emit_path(&mut builder, non_empty[idx]);
         }
 
         // 2. Cut outer weeding border last
         if let Some(wbox) = &output.weeding_box {
-            let compensated_box = compensator.process_path(wbox);
-            if !compensated_box.is_empty() {
-                total_points += compensated_box.len();
-                let start = compensated_box[0];
-                builder.pen_up(mm_to_plotter(start.x), mm_to_plotter(start.y));
-                for pt in &compensated_box[1..] {
-                    builder.pen_down(mm_to_plotter(pt.x), mm_to_plotter(pt.y));
-                }
-            }
+            total_points += emit_path(&mut builder, wbox);
         }
 
         Ok((builder.finish(), total_points))
     }
 
-    fn execute_test_pattern(&mut self) {
+    fn run_embedded_test_pattern(&mut self, svg: &str, label: &str, message: &str) {
         if self.is_cutting {
             self.log("[Warning] A cut job is already in progress.".to_string());
             return;
         }
 
         let doc_count_before = self.loaded_docs.len();
-        self.add_svg_content(EMBEDDED_TEST_CUT_SVG, "test_cut.svg", None);
-        self.log("Cutting Test Pattern (with blade compensation & safe background streaming)...".to_string());
+        self.add_svg_content(svg, label, None);
+        self.log(message.to_string());
         self.execute_cut(false);
         // Remove the test pattern from the project after cutting so it doesn't pollute the user's artwork
         if self.loaded_docs.len() == doc_count_before + 1 {
@@ -1869,7 +1919,15 @@ impl RedsailGuiApp {
         }
     }
 
-    fn build_test_box_hpgl(output: &TransformedOutput, _speed: u32, _force: u32) -> Result<TestBoxPlan, String> {
+    fn execute_test_pattern(&mut self) {
+        self.run_embedded_test_pattern(
+            EMBEDDED_TEST_CUT_SVG,
+            "test_cut.svg",
+            "Cutting Test Pattern (with blade compensation & safe background streaming)...",
+        );
+    }
+
+    fn build_test_box_hpgl(output: &TransformedOutput) -> Result<TestBoxPlan, String> {
         // Determine outer bounding rectangle in cut coordinates
         let (min_x, min_y, max_x, max_y) = if let Some(wbox) = &output.weeding_box {
             let mut bx0 = f64::MAX;
@@ -1948,7 +2006,7 @@ impl RedsailGuiApp {
         self.ensure_transform_computed();
         let output = self.machine_cache.as_ref().unwrap().clone();
         if output.active_paths.is_empty() {
-            self.log("[Warning] No active vector paths to trace. Please check at least one layer in Artwork & Layers.".to_string());
+            self.log("[Warning] No active vector paths to trace. Please check at least one layer in Layers.".to_string());
             return;
         }
 
@@ -1966,7 +2024,7 @@ impl RedsailGuiApp {
             return;
         }
 
-        let plan = match Self::build_test_box_hpgl(&output, self.speed, self.force) {
+        let plan = match Self::build_test_box_hpgl(&output) {
             Ok(res) => res,
             Err(msg) => {
                 self.log(format!("[Warning] {}", msg));
@@ -1983,30 +2041,22 @@ impl RedsailGuiApp {
         self.cut_progress_bytes = 0;
         self.cut_total_bytes = plan.hpgl.len();
         self.is_cutting = true;
+        self.show_console_log = true;
 
+        let pacing_mms = self.effective_app_pacing_mms();
         let _ = self.cmd_tx.send(SerialCommand::ExecuteHpgl {
             hpgl: plan.hpgl,
-            machine_speed_mms: self.machine_speed_mms as f64,
+            machine_speed_mms: pacing_mms as f64,
             extra_curve_delay_ms: self.curve_delay_ms as u64,
         });
     }
 
     fn execute_axis_test_pattern(&mut self) {
-        if self.is_cutting {
-            self.log("[Warning] A cut job is already in progress.".to_string());
-            return;
-        }
-
-        let doc_count_before = self.loaded_docs.len();
-        self.add_svg_content(EMBEDDED_AXIS_TEST_SVG, "axis_test.svg", None);
-        self.log("Cutting Axis Test Pattern (aligned with visual canvas preview)...".to_string());
-        self.execute_cut(false);
-        // Remove the test pattern from the project after cutting so it doesn't pollute the user's artwork
-        if self.loaded_docs.len() == doc_count_before + 1 {
-            self.loaded_docs.truncate(doc_count_before);
-            self.transform_dirty = true;
-            self.log("Test pattern removed from project.".to_string());
-        }
+        self.run_embedded_test_pattern(
+            EMBEDDED_AXIS_TEST_SVG,
+            "axis_test.svg",
+            "Cutting Axis Test Pattern (aligned with visual canvas preview)...",
+        );
     }
 
     fn cancel_cut(&mut self) {
@@ -2038,18 +2088,24 @@ impl RedsailGuiApp {
                     return;
                 }
 
+                let pacing_mms = self.effective_app_pacing_mms();
                 self.log(format!(
-                    "Starting cut job on {} at {} baud (Flow: {})...",
-                    self.selected_port, self.baud, self.flow_mode
+                    "Starting cut job on {} at {} baud (Flow: {} · App pacing: {} mm/s [25–50] · Set Redsail panel >= {} mm/s, e.g. 100 mm/s)...",
+                    self.selected_port,
+                    self.baud,
+                    self.flow_mode,
+                    pacing_mms,
+                    pacing_mms.max(100)
                 ));
 
                 self.cut_progress_bytes = 0;
                 self.cut_total_bytes = hpgl.len();
                 self.is_cutting = true;
+                self.show_console_log = true;
 
                 let _ = self.cmd_tx.send(SerialCommand::ExecuteHpgl {
                     hpgl,
-                    machine_speed_mms: self.machine_speed_mms as f64,
+                    machine_speed_mms: pacing_mms as f64,
                     extra_curve_delay_ms: self.curve_delay_ms as u64,
                 });
             }
@@ -2159,10 +2215,6 @@ impl RedsailGuiApp {
             "IN;PA;PU;PU0,500;PU0,0;PG;",
             "Test Connection (init -> 12.5mm nudge -> origin -> PG)",
         );
-    }
-
-    fn feed_out(&mut self, dist_mm: f64) {
-        self.jog_feed(dist_mm);
     }
 
     fn pen_drop(&mut self) {
@@ -2487,7 +2539,7 @@ impl RedsailGuiApp {
             )
             .show(ctx, |ui| {
                 ui.horizontal(|ui| {
-                    // Brand wordmark + quick Open SVG action
+                    // Brand wordmark
                     ui.label(egui::RichText::new("PLOTTER").strong().size(15.5).color(palette.accent));
                     ui.label(egui::RichText::new("Studio").size(14.5).color(palette.text_secondary));
                     ui.label(
@@ -2496,15 +2548,6 @@ impl RedsailGuiApp {
                             .size(10.5)
                             .color(palette.text_muted),
                     );
-
-                    ui.add_space(8.0);
-                    if ui
-                        .button(format!("{} Open SVG", icons::FOLDER_OPEN))
-                        .on_hover_text("Open SVG file(s) (Ctrl+O)")
-                        .clicked()
-                    {
-                        self.open_multi_file_dialog();
-                    }
 
                     // Right-aligned status, emergency stop, and workspace controls
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -2534,7 +2577,7 @@ impl RedsailGuiApp {
                         )
                         .fill(pill_bg)
                         .stroke(Stroke::new(1.0_f32, dot_color.linear_multiply(0.45)))
-                        .corner_radius(egui::CornerRadius::same(6));
+                        .corner_radius(egui::CornerRadius::same(255));
                         if ui
                             .add(conn_btn)
                             .on_hover_text(if self.selected_port.is_empty() {
@@ -2568,7 +2611,8 @@ impl RedsailGuiApp {
                             palette.accent
                         } else {
                             palette.card_bg
-                        });
+                        })
+                        .corner_radius(egui::CornerRadius::same(255));
                         if ui
                             .add(view_btn)
                             .on_hover_text("Theme brightness, accent color, and screen mode")
@@ -2617,7 +2661,7 @@ impl RedsailGuiApp {
                         });
                     });
                     egui::ScrollArea::vertical()
-                        .max_height(105.0)
+                        .max_height(145.0)
                         .stick_to_bottom(true)
                         .show(ui, |ui| {
                             for line in &self.status_log {
@@ -2625,6 +2669,8 @@ impl RedsailGuiApp {
                                     palette.danger
                                 } else if line.starts_with("[Success]") || line.starts_with("[Machine] Connected") {
                                     palette.success
+                                } else if line.starts_with("[TX]") {
+                                    palette.text_primary
                                 } else if line.starts_with("[Machine]") || line.starts_with("[DRY RUN]") {
                                     palette.info
                                 } else if line.starts_with("[Warning]") {
@@ -2688,35 +2734,49 @@ impl RedsailGuiApp {
                     .inner_margin(egui::Margin::symmetric(10, 8)),
             )
             .show(ctx, |ui| {
-                // Top segmented tabs: Design & Layout | Cut & Material
-                egui::Frame::NONE
-                    .fill(palette.sub_surface_bg)
-                    .stroke(Stroke::new(1.0_f32, palette.card_stroke))
-                    .corner_radius(egui::CornerRadius::same(7))
-                    .inner_margin(egui::Margin::same(3))
-                    .show(ui, |ui| {
-                        ui.horizontal(|ui| {
-                            let tab_w = ((ui.available_width() - 6.0) / 2.0).max(80.0);
-                            for (tab, icon, label) in [
-                                (StudioTab::Design, icons::STACK, "Design & Layout"),
-                                (StudioTab::Cut, icons::SLIDERS, "Cut & Material"),
-                            ] {
-                                let active = self.studio_tab == tab;
-                                let btn = egui::Button::new(
-                                    egui::RichText::new(format!("{} {}", icon, label))
-                                        .size(11.5)
-                                        .strong()
-                                        .color(if active { palette.on_accent } else { palette.text_secondary }),
-                                )
-                                .fill(if active { palette.accent } else { Color32::TRANSPARENT })
-                                .stroke(Stroke::NONE)
-                                .corner_radius(egui::CornerRadius::same(5));
-                                if ui.add_sized([tab_w, 26.0], btn).clicked() {
-                                    self.studio_tab = tab;
+                // Top segmented tabs (Design & Layout | Cut & Material) + collapse arrow button
+                ui.horizontal(|ui| {
+                    let collapse_w = 26.0;
+                    let total_w = ui.available_width();
+                    let tab_w = ((total_w - collapse_w - 22.0) / 2.0).max(76.0);
+                    egui::Frame::NONE
+                        .fill(palette.sub_surface_bg)
+                        .stroke(Stroke::new(1.0_f32, palette.card_stroke))
+                        .corner_radius(egui::CornerRadius::same(7))
+                        .inner_margin(egui::Margin::same(3))
+                        .show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                for (tab, icon, label) in [
+                                    (StudioTab::Design, icons::STACK, "Design & Layout"),
+                                    (StudioTab::Cut, icons::SLIDERS, "Cut & Material"),
+                                ] {
+                                    let active = self.studio_tab == tab;
+                                    let btn = egui::Button::new(
+                                        egui::RichText::new(format!("{} {}", icon, label))
+                                            .size(11.5)
+                                            .strong()
+                                            .color(if active { palette.on_accent } else { palette.text_secondary }),
+                                    )
+                                    .fill(if active { palette.accent } else { Color32::TRANSPARENT })
+                                    .stroke(Stroke::NONE)
+                                    .corner_radius(egui::CornerRadius::same(5));
+                                    if ui.add_sized([tab_w, 26.0], btn).clicked() {
+                                        self.studio_tab = tab;
+                                    }
                                 }
-                            }
+                            });
                         });
-                    });
+
+                    if panel_arrow_button(
+                        ui,
+                        palette,
+                        icons::ARROW_LEFT,
+                        "Collapse Design panel",
+                        Vec2::new(collapse_w, 32.0),
+                    ) {
+                        self.show_design_panel = false;
+                    }
+                });
 
                 ui.add_space(6.0);
 
@@ -2752,11 +2812,11 @@ impl RedsailGuiApp {
     }
 
     fn render_design_tab(&mut self, ui: &mut egui::Ui, palette: &ThemePalette) {
-        // --- Card 1: Artwork & Layers ---
+        // --- Card 1: Layers ---
         panel_card(ui, palette, |ui| {
             ui.horizontal(|ui| {
                 ui.label(
-                    egui::RichText::new(format!("{} Artwork & Layers", icons::FOLDER_OPEN))
+                    egui::RichText::new(format!("{} Layers", icons::FOLDER_OPEN))
                         .strong()
                         .size(12.5)
                         .color(palette.text_primary),
@@ -2806,33 +2866,21 @@ impl RedsailGuiApp {
                 }
             });
 
-            ui.add_space(4.0);
-            ui.horizontal(|ui| {
-                let input_w = (ui.available_width() - 56.0).max(80.0);
-                let edit_resp = ui.add_sized(
-                    [input_w, 24.0],
-                    egui::TextEdit::singleline(&mut self.svg_path_input)
-                        .hint_text("Path or test_cut.svg…"),
-                );
-                let enter_pressed =
-                    edit_resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-                if ui.add_sized([50.0, 24.0], egui::Button::new("Load")).clicked() || enter_pressed {
-                    self.load_svg();
+            ui.add_space(3.0);
+            ui.horizontal_wrapped(|ui| {
+                ui.label(egui::RichText::new("Samples:").size(10.5).color(palette.text_muted));
+                if ui.small_button("+ JAI GANESH").on_hover_text("Load embedded JAI GANESH sample SVG (112.1 × 15.1 mm)").clicked() {
+                    self.add_svg_content(EMBEDDED_JAI_GANESH_SVG, "jai_ganesh.svg", None);
                 }
-            });
-
-            if self.developer_mode {
-                ui.add_space(3.0);
-                ui.horizontal(|ui| {
-                    ui.label(egui::RichText::new("Samples:").size(10.5).color(palette.text_muted));
+                if self.developer_mode {
                     if ui.small_button("+ Test Cut").on_hover_text("Add embedded calibration square & circle").clicked() {
                         self.add_svg_content(EMBEDDED_TEST_CUT_SVG, "test_cut.svg", None);
                     }
                     if ui.small_button("+ Axis Test").on_hover_text("Add embedded axis orientation glyph").clicked() {
                         self.add_svg_content(EMBEDDED_AXIS_TEST_SVG, "axis_test.svg", None);
                     }
-                });
-            }
+                }
+            });
 
             ui.add_space(4.0);
             ui.horizontal(|ui| {
@@ -3260,8 +3308,6 @@ impl RedsailGuiApp {
                         if ui.selectable_value(&mut self.selected_preset, *preset, label).clicked()
                             && *preset != MaterialPreset::Custom
                         {
-                            self.speed = sp;
-                            self.force = fo;
                             self.blade_offset = off;
                             self.transform_dirty = true;
                             self.log(format!(
@@ -3306,7 +3352,7 @@ impl RedsailGuiApp {
                         .step_by(0.005)
                         .text("Curve Tol (mm)"),
                 )
-                .on_hover_text("Lower = smoother curves with more points (0.01–0.02 mm recommended). Re-load SVGs to apply.")
+                .on_hover_text("Lower = smoother curves with more points (0.025 mm = 1 plotter step). Re-load SVGs to apply.")
                 .changed()
             {
                 self.transform_dirty = true;
@@ -3316,17 +3362,59 @@ impl RedsailGuiApp {
                 ));
             }
 
-            ui.add(
-                egui::Slider::new(&mut self.machine_speed_mms, 5..=400)
-                    .text("Machine Speed (mm/s)"),
-            )
-            .on_hover_text("Actual speed set on your plotter panel (mm/s). Keeps buffer pacing and return-home timing synced.");
+            if ui
+                .checkbox(
+                    &mut self.auto_speed_by_cut_length,
+                    "Auto Pacing by Cut Length (25–50 mm/s)",
+                )
+                .on_hover_text("Sets app pacing to 25 mm/s when total cut length <= 1000 mm, and 50 mm/s when > 1000 mm.")
+                .changed()
+                && self.auto_speed_by_cut_length
+            {
+                let len_mm = self
+                    .machine_cache
+                    .as_ref()
+                    .map(Self::total_cut_length_mm)
+                    .unwrap_or(0.0);
+                self.machine_speed_mms = Self::auto_app_pacing_for_length(len_mm);
+            }
+
+            if ui
+                .add(
+                    egui::Slider::new(
+                        &mut self.machine_speed_mms,
+                        Self::AUTO_PACING_MIN_MMS..=Self::AUTO_PACING_MAX_MMS,
+                    )
+                    .text("App Pacing (mm/s)"),
+                )
+                .on_hover_text("PC serial pacing speed strictly bounded to 25–50 mm/s. Dragging disables Auto mode.")
+                .changed()
+            {
+                self.auto_speed_by_cut_length = false;
+                self.machine_speed_mms = self.effective_app_pacing_mms();
+            }
 
             ui.add_space(4.0);
+            let cut_len_mm = self
+                .machine_cache
+                .as_ref()
+                .map(Self::total_cut_length_mm)
+                .unwrap_or(0.0);
+            let speed_notice = if self.auto_speed_by_cut_length {
+                format!(
+                    "Auto pacing: {} mm/s for {:.1} mm cut length (min 25, max 50). Set Redsail panel to 100 mm/s before sending.",
+                    self.machine_speed_mms, cut_len_mm
+                )
+            } else {
+                format!(
+                    "Manual app pacing: {} mm/s (limit 25–50). Set Redsail panel to 100 mm/s before CUT NOW / Send.",
+                    self.machine_speed_mms
+                )
+            };
             ui.label(
-                egui::RichText::new("Speed & blade force are controlled on your plotter LCD panel.")
-                    .size(10.0)
-                    .color(palette.text_muted),
+                egui::RichText::new(speed_notice)
+                    .size(10.5)
+                    .color(palette.warning),
             );
 
             if self.developer_mode {
@@ -3462,7 +3550,16 @@ impl RedsailGuiApp {
             self.studio_tab = StudioTab::Cut;
         }
 
-        ui.add_space(5.0);
+        ui.add_space(4.0);
+        ui.label(
+            egui::RichText::new(format!(
+                "Set Redsail panel >= {} mm/s (100 mm/s verified) before sending",
+                self.machine_speed_mms.max(100)
+            ))
+            .size(10.5)
+            .color(palette.warning),
+        );
+        ui.add_space(4.0);
 
         let cut_fill = if self.is_cutting {
             Color32::from_rgb(180, 120, 0)
@@ -3554,6 +3651,16 @@ impl RedsailGuiApp {
             )
             .show(ctx, |ui| {
                 ui.horizontal(|ui| {
+                    if panel_arrow_button(
+                        ui,
+                        palette,
+                        icons::ARROW_RIGHT,
+                        "Collapse Machine panel",
+                        Vec2::new(26.0, 24.0),
+                    ) {
+                        self.show_machine_panel = false;
+                    }
+                    ui.add_space(4.0);
                     ui.label(
                         egui::RichText::new("Machine Pendant")
                             .strong()
@@ -3863,14 +3970,14 @@ impl RedsailGuiApp {
                                     .on_hover_text("Pull vinyl 100 mm back")
                                     .clicked()
                                 {
-                                    self.feed_out(-100.0);
+                                    self.jog_feed(-100.0);
                                 }
                                 if ui
                                     .add_sized([w, 26.0], egui::Button::new("+100 mm Feed"))
                                     .on_hover_text("Advance vinyl 100 mm forward")
                                     .clicked()
                                 {
-                                    self.feed_out(100.0);
+                                    self.jog_feed(100.0);
                                 }
                             });
 
@@ -4293,6 +4400,20 @@ impl RedsailGuiApp {
             .inner_margin(egui::Margin::symmetric(12, 5))
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
+                    let show_side_panels = self.screen_mode == ScreenMode::Normal;
+                    if show_side_panels && !self.show_design_panel {
+                        if panel_arrow_button(
+                            ui,
+                            palette,
+                            &format!("{} Design", icons::ARROW_RIGHT),
+                            "Show Design panel",
+                            Vec2::new(0.0, 22.0),
+                        ) {
+                            self.show_design_panel = true;
+                        }
+                        ui.separator();
+                    }
+
                     ui.toggle_value(&mut self.show_rulers, format!("{} Rulers", icons::RULER))
                         .on_hover_text("Toggle metric CAD edge rulers");
                     ui.toggle_value(&mut self.show_grid, format!("{} Grid", icons::GRID_FOUR))
@@ -4326,8 +4447,20 @@ impl RedsailGuiApp {
                             .on_hover_text("Preview exact Machine HP-GL orientation (Flip X / Flip Y / Swap) on the canvas");
                     }
 
-                    // Right-aligned zoom controls (always fits cleanly)
+                    // Right-aligned zoom controls + collapsed Machine expand arrow (always fits cleanly)
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if show_side_panels && !self.show_machine_panel {
+                            if panel_arrow_button(
+                                ui,
+                                palette,
+                                &format!("Machine {}", icons::ARROW_LEFT),
+                                "Show Machine panel",
+                                Vec2::new(0.0, 22.0),
+                            ) {
+                                self.show_machine_panel = true;
+                            }
+                            ui.separator();
+                        }
                         if ui
                             .small_button(format!("{} Fit", icons::ARROWS_OUT))
                             .on_hover_text("Fit artwork to canvas (F or double-click canvas)")
@@ -4976,7 +5109,6 @@ impl RedsailGuiApp {
     }
 }
 
-#[allow(dead_code)]
 pub mod icons {
     pub const ARROW_CLOCKWISE: &str = "\u{e036}";
     pub const ARROW_DOWN: &str = "\u{e03e}";
@@ -5010,7 +5142,6 @@ pub mod icons {
     pub const STACK: &str = "\u{e466}";
     pub const STOP: &str = "\u{e46c}";
     pub const SUN: &str = "\u{e472}";
-    pub const TARGET: &str = "\u{e47c}";
     pub const TERMINAL_WINDOW: &str = "\u{eae8}";
     pub const TRASH: &str = "\u{e4a6}";
     pub const WARNING: &str = "\u{e4e0}";
@@ -5207,6 +5338,22 @@ mod tests {
         assert_eq!(CanvasOriginCorner::TopLeft.short_name(), "Origin: Top-Left");
     }
 
+    fn bounds_of(paths: &[Vec<kurbo::Point>]) -> (f64, f64, f64, f64) {
+        let mut min_x = f64::MAX;
+        let mut min_y = f64::MAX;
+        let mut max_x = f64::MIN;
+        let mut max_y = f64::MIN;
+        for path in paths {
+            for pt in path {
+                if pt.x < min_x { min_x = pt.x; }
+                if pt.x > max_x { max_x = pt.x; }
+                if pt.y < min_y { min_y = pt.y; }
+                if pt.y > max_y { max_y = pt.y; }
+            }
+        }
+        (min_x, min_y, max_x, max_y)
+    }
+
     #[test]
     fn test_machine_axis_options_change_hpgl_and_test_box() {
         let mut app = RedsailGuiApp::default();
@@ -5228,7 +5375,7 @@ mod tests {
         app.transform_dirty = true;
         app.ensure_transform_computed();
         let unswapped_out = app.machine_cache.as_ref().unwrap().clone();
-        let plan = RedsailGuiApp::build_test_box_hpgl(&unswapped_out, 20, 40).unwrap();
+        let plan = RedsailGuiApp::build_test_box_hpgl(&unswapped_out).unwrap();
         // axis_test.svg is wider (61mm) than tall (40mm) when swap_xy is false
         assert!(
             plan.width_mm > plan.height_mm,
@@ -5237,7 +5384,7 @@ mod tests {
             plan.height_mm
         );
         // First PU corner after PU; should use (min_x, min_y), not swapped (min_y, min_x)
-        let (bx0, by0, bx1, by1) = unswapped_out.active_bounds;
+        let (bx0, by0, bx1, by1) = bounds_of(&unswapped_out.active_paths);
         let expected_corner = format!("PU{},{};", mm_to_plotter(bx1), mm_to_plotter(by0));
         assert!(
             plan.hpgl.contains(&expected_corner),
@@ -5254,8 +5401,8 @@ mod tests {
         app.add_svg_content(EMBEDDED_AXIS_TEST_SVG, "axis_test.svg", None);
         app.ensure_transform_computed();
 
-        let c0 = app.canvas_cache.as_ref().unwrap().active_bounds;
-        let m0 = app.machine_cache.as_ref().unwrap().active_bounds;
+        let c0 = bounds_of(&app.canvas_cache.as_ref().unwrap().active_paths);
+        let m0 = bounds_of(&app.machine_cache.as_ref().unwrap().active_paths);
         let w0 = c0.2 - c0.0;
         let h0 = c0.3 - c0.1;
         assert!(w0 > h0);
@@ -5264,8 +5411,8 @@ mod tests {
         app.design_rotation = DesignRotation::Deg90;
         app.transform_dirty = true;
         app.ensure_transform_computed();
-        let c90 = app.canvas_cache.as_ref().unwrap().active_bounds;
-        let m90 = app.machine_cache.as_ref().unwrap().active_bounds;
+        let c90 = bounds_of(&app.canvas_cache.as_ref().unwrap().active_paths);
+        let m90 = bounds_of(&app.machine_cache.as_ref().unwrap().active_paths);
         assert!((c90.2 - c90.0 - h0).abs() < 1e-6);
         assert!((c90.3 - c90.1 - w0).abs() < 1e-6);
         assert_ne!(m0, m90, "design_rotation must also rotate machine output");
@@ -5307,7 +5454,7 @@ mod tests {
         assert!((top_left_mach.y - bot_left_mach.y).abs() < 1e-6, "SVG left edge should keep constant Carriage");
 
         // Verify DesignRotation::Deg90 rotates clockwise: SVG Top-Left moves to new Top-Right
-        let c0 = app.canvas_cache.as_ref().unwrap().active_bounds;
+        let c0 = bounds_of(&app.canvas_cache.as_ref().unwrap().active_paths);
         let orig_h = c0.3 - c0.1;
         app.design_rotation = DesignRotation::Deg90;
         app.transform_dirty = true;
@@ -5315,5 +5462,56 @@ mod tests {
         let rot_pts = &app.canvas_cache.as_ref().unwrap().active_paths[0];
         assert!((rot_pts[0].x - (c0.0 + orig_h)).abs() < 1e-6);
         assert!((rot_pts[0].y - c0.1).abs() < 1e-6);
+    }
+
+    #[test]
+    fn test_find_preferred_port_defaults_to_ttyusb0() {
+        assert_eq!(find_preferred_port(&[]), "/dev/ttyUSB0");
+
+        let ports = vec![
+            DetectedPort {
+                name: "/dev/ttyS0".to_string(),
+                description: "Standard Serial Port".to_string(),
+                is_likely_cutter: false,
+            },
+            DetectedPort {
+                name: "/dev/ttyUSB0".to_string(),
+                description: "USB Serial".to_string(),
+                is_likely_cutter: false,
+            },
+        ];
+        assert_eq!(find_preferred_port(&ports), "/dev/ttyUSB0");
+    }
+
+    #[test]
+    fn test_auto_app_pacing_scales_with_cut_length_and_clamps_25_to_50() {
+        assert_eq!(RedsailGuiApp::auto_app_pacing_for_length(0.0), 25);
+        assert_eq!(RedsailGuiApp::auto_app_pacing_for_length(500.0), 25);
+        assert_eq!(RedsailGuiApp::auto_app_pacing_for_length(1000.0), 25);
+        assert_eq!(RedsailGuiApp::auto_app_pacing_for_length(1000.1), 50);
+        assert_eq!(RedsailGuiApp::auto_app_pacing_for_length(5000.0), 50);
+
+        let mut app = RedsailGuiApp::default();
+        assert!(app.auto_speed_by_cut_length);
+
+        app.add_svg_content(EMBEDDED_TEST_CUT_SVG, "test_cut.svg", None);
+        app.ensure_transform_computed();
+        assert_eq!(
+            app.effective_app_pacing_mms(),
+            25,
+            "cut length <= 1000 mm should use 25 mm/s"
+        );
+
+        app.clear_all_documents();
+        app.add_svg_content(EMBEDDED_JAI_GANESH_SVG, "jai_ganesh.svg", None);
+        app.custom_width_mm = app.orig_width_mm * 3.0;
+        app.custom_height_mm = app.orig_height_mm * 3.0;
+        app.transform_dirty = true;
+        app.ensure_transform_computed();
+        assert_eq!(
+            app.effective_app_pacing_mms(),
+            50,
+            "scaled JAI GANESH (> 1000 mm cut length) should switch to 50 mm/s"
+        );
     }
 }

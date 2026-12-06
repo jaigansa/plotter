@@ -10,4 +10,13 @@ roxmltree = "0.20"
 kurbo = "0.11"
 eframe = "0.31"
 
+# eguidev: AI-assisted egui development tooling (Playwright for egui).
+# Enable with: cargo build --features eguidev
+eguidev = { version = "0.1", optional = true }
+eguidev_runtime = { version = "0.1", optional = true }
+
+[features]
+default = []
+eguidev = ["dep:eguidev", "dep:eguidev_runtime"]
+
 

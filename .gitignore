@@ -1,5 +1,7 @@
 /target
 /dist
+/.agents
+/.opencode
 *.hpgl
 *.plt
 *.log

@@ -13,32 +13,40 @@ A lightweight, standalone pure Rust desktop CAD/CAM application & CLI tool to pa
 
 ## Quick Start & Installation
 
+All build, run, install, update, removal, and release workflows live in [`plotter.sh`](plotter.sh):
+
 ### Build & Run
 ```bash
-./build.sh          # Builds optimized release binary
-./build.sh --debug  # Builds debug binary
+./plotter.sh build            # Builds optimized release binary
+./plotter.sh build --debug    # Builds debug binary
+./plotter.sh build --test     # Runs unit tests
+./plotter.sh run              # Launches the GUI (builds release if missing)
+./plotter.sh run list-ports   # Runs any CLI subcommand
 ```
 
-### Install to System / Desktop Launcher
+### Install, Update & Remove
 ```bash
 # Install for current user (~/.local/bin + desktop app launcher icon):
-./install.sh --user
+./plotter.sh install --user
 
-# Or install system-wide (/usr/local/bin):
-sudo ./install.sh --system
+# Or install system-wide (/usr/local/bin + udev rules):
+sudo ./plotter.sh install --system
 
-# To uninstall:
-./install.sh --uninstall
+# Rebuild, run tests & reinstall latest build:
+./plotter.sh update
+
+# Remove installed binary, desktop entry & icon:
+./plotter.sh remove --user
 ```
 
 ### Packaging & GitHub Releases
 ```bash
 # Create distribution tarball (.tar.gz) + SHA256SUMS in dist/:
-./package.sh
+./plotter.sh package
 
 # Create tag and publish release to GitHub using gh CLI:
-./release.sh
-./release.sh --dry-run   # Preview release notes without publishing
+./plotter.sh release
+./plotter.sh release --dry-run   # Preview release notes without publishing
 ```
 
 ## Launching the GUI
@@ -82,6 +90,18 @@ redsail-cutter gui
 - `--weeding-box`: Add an outer rectangular weeding frame (default: true)
 - `--weeding-margin`: Distance in mm between artwork and weeding box (default: 5.0 mm)
 - `--flip-y`: Flip Y axis to match plotter orientation (default: true)
-- `--swap-xy`: Rotate cut by 90 degrees (default: false)
-- `--tolerance`: Curve flattening resolution in mm (default: 0.05 mm)
+- `--swap-xy`: Rotate cut by 90 degrees (default: true)
+- `--tolerance`: Curve flattening resolution in mm (default: 0.025 mm)
 - `--scale`: Scale factor (default: 1.0)
+
+## Recommended Redsail Setup
+
+- **Serial Port**: `/dev/ttyUSB0` at `9600` baud (`8N1`, `Flow Control: None`, `64`-byte chunked HP-GL streaming + `2000 ms` `PG;` settle).
+- **Verified Speed Pairing**: **Auto App Pacing** selects **`25 mm/s`** for cut lengths `<= 1000 mm` and **`50 mm/s`** for cut lengths `> 1000 mm` (clamped `25–50 mm/s`), paired with **`100 mm/s` on the Redsail front panel**. Curves stay smooth without RX buffer overflow.
+- **Live Serial Console**: Clicking **CUT NOW** (or **Test Box**) opens the bottom **Serial Console** drawer and streams every transmitted `[TX]` chunk live.
+
+## Documentation
+
+- [`docs/hpgl.md`](docs/hpgl.md) — Redsail HP-GL protocol contract and FTDI transport specification.
+- [`docs/investigation.md`](docs/investigation.md) — Static-analysis reference of the Easy Cut Studio 6 send pipeline.
+- [`docs/comparison.md`](docs/comparison.md) — Contract vs. Rust implementation comparison.

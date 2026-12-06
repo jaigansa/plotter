@@ -1,5 +1,7 @@
-use kurbo::{BezPath, Circle, Ellipse, Line, PathEl, Point, Rect, Shape, Vec2};
+use crate::hpgl::{simplify_curve_points, CurvePoint};
+use kurbo::{Affine, BezPath, Circle, Ellipse, Line, PathEl, Point, Rect, Shape, Vec2};
 use roxmltree::{Document, Node};
+use std::collections::HashMap;
 
 /// A single cut path extracted from an SVG shape or path element
 #[derive(Debug, Clone, PartialEq)]
@@ -7,7 +9,6 @@ pub struct SvgPathItem {
     pub id: String,
     pub name: String,
     pub points: Vec<Point>,
-    pub stroke_color: Option<String>,
     pub is_closed: bool,
     pub selected: bool,
 }
@@ -104,9 +105,6 @@ impl SvgGroupItem {
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct SvgDocument {
     pub filename: String,
-    pub filepath: Option<String>,
-    pub width_mm: Option<f64>,
-    pub height_mm: Option<f64>,
     pub root_group: SvgGroupItem,
     /// Flattened view of all selected paths for easy iteration
     pub paths: Vec<Vec<Point>>,
@@ -115,13 +113,6 @@ pub struct SvgDocument {
 }
 
 impl SvgDocument {
-    #[allow(dead_code)]
-    pub fn collect_selected_paths(&self, out: &mut Vec<Vec<Point>>) {
-        if self.selected {
-            self.root_group.collect_selected_paths(out);
-        }
-    }
-
     pub fn collect_all_paths(&self, out: &mut Vec<(Vec<Point>, bool)>) {
         if self.selected {
             self.root_group.collect_all_paths(out);
@@ -159,33 +150,51 @@ impl SvgDocument {
 
 pub fn parse_svg(svg_content: &str, tolerance_mm: f64) -> Result<SvgDocument, String> {
     let doc = Document::parse(svg_content).map_err(|e| format!("XML parse error: {}", e))?;
-    let mut result = SvgDocument {
-        filename: "Design.svg".to_string(),
-        filepath: None,
-        width_mm: None,
-        height_mm: None,
-        root_group: SvgGroupItem::new("root".to_string(), "Root".to_string(), false),
-        paths: Vec::new(),
-        selected: true,
-        expanded: true,
+    let root = doc.root_element();
+    let width_mm = root.attribute("width").and_then(parse_length);
+    let height_mm = root.attribute("height").and_then(parse_length);
+
+    // Parse viewBox: "min-x min-y width height" in user units
+    let view_box = root.attribute("viewBox").and_then(|vb| {
+        let nums: Vec<f64> = vb
+            .split(|c: char| c.is_whitespace() || c == ',')
+            .filter(|s| !s.is_empty())
+            .filter_map(|s| s.parse::<f64>().ok())
+            .collect();
+        (nums.len() == 4).then(|| (nums[0], nums[1], nums[2], nums[3]))
+    });
+
+    // Compute units_per_mm: how many SVG user units equal 1 mm.
+    // If viewBox and width/height are both present:
+    //   units_per_mm = viewBox_width / width_mm  (user units per mm)
+    // If only viewBox: assume 1 user unit = 1 mm (units_per_mm = 1.0)
+    // If only width/height: assume viewBox matches width/height in mm
+    let units_per_mm = match (view_box, width_mm, height_mm) {
+        (Some((_, _, vb_w, vb_h)), Some(w), Some(h)) if w > 0.0 && h > 0.0 && vb_w > 0.0 && vb_h > 0.0 => {
+            let scale_x = vb_w / w;
+            let scale_y = vb_h / h;
+            (scale_x + scale_y) / 2.0
+        }
+        (Some((_, _, vb_w, _)), Some(w), _) if w > 0.0 && vb_w > 0.0 => vb_w / w,
+        (Some((_, _, _, vb_h)), _, Some(h)) if h > 0.0 && vb_h > 0.0 => vb_h / h,
+        _ => 1.0, // 1 user unit = 1 mm by default
     };
 
-    let root = doc.root_element();
-    if let Some(w) = root.attribute("width") {
-        result.width_mm = parse_length(w);
-    }
-    if let Some(h) = root.attribute("height") {
-        result.height_mm = parse_length(h);
-    }
+    let mm_per_unit = if units_per_mm > 0.0 { 1.0 / units_per_mm } else { 1.0 };
+    let mut defs = HashMap::new();
+    let mut root_group = parse_group_node(root, tolerance_mm, Affine::IDENTITY, mm_per_unit, &mut defs);
+    root_group.name = "Document Root".to_string();
 
-    result.root_group = parse_group_node(root, tolerance_mm);
-    result.root_group.name = "Document Root".to_string();
+    let mut paths = Vec::new();
+    root_group.collect_selected_paths(&mut paths);
 
-    let mut all_selected = Vec::new();
-    result.root_group.collect_selected_paths(&mut all_selected);
-    result.paths = all_selected;
-
-    Ok(result)
+    Ok(SvgDocument {
+        filename: "Design.svg".to_string(),
+        root_group,
+        paths,
+        selected: true,
+        expanded: true,
+    })
 }
 
 fn get_node_attribute<'a>(node: &'a Node<'a, 'a>, attr_name: &str) -> Option<&'a str> {
@@ -202,7 +211,122 @@ fn get_node_attribute<'a>(node: &'a Node<'a, 'a>, attr_name: &str) -> Option<&'a
         .map(|a| a.value())
 }
 
-fn parse_group_node(node: Node, tolerance: f64) -> SvgGroupItem {
+/// Parse an SVG transform string into an Affine transform.
+/// Supports: translate, scale, rotate, skewX, skewY, matrix
+fn parse_svg_transform(s: &str) -> Affine {
+    let mut result = Affine::IDENTITY;
+    // Parse each transform function: name(args)
+    for func in s.split(')') {
+        let func = func.trim();
+        if func.is_empty() {
+            continue;
+        }
+        if let Some((name, args_str)) = func.split_once('(') {
+            let name = name.trim();
+            let args: Vec<f64> = args_str
+                .split(|c: char| c.is_whitespace() || c == ',')
+                .filter(|s| !s.is_empty())
+                .filter_map(|s| s.trim().parse::<f64>().ok())
+                .collect();
+            let t = match name {
+                "translate" => {
+                    let tx = args.first().copied().unwrap_or(0.0);
+                    let ty = args.get(1).copied().unwrap_or(0.0);
+                    Affine::translate(Vec2::new(tx, ty))
+                }
+                "scale" => {
+                    let sx = args.first().copied().unwrap_or(1.0);
+                    let sy = args.get(1).copied().unwrap_or(sx);
+                    Affine::scale_non_uniform(sx, sy)
+                }
+                "rotate" => {
+                    let angle = args.first().copied().unwrap_or(0.0).to_radians();
+                    if args.len() >= 3 {
+                        let cx = args[1];
+                        let cy = args[2];
+                        Affine::translate(Vec2::new(cx, cy))
+                            * Affine::rotate(angle)
+                            * Affine::translate(Vec2::new(-cx, -cy))
+                    } else {
+                        Affine::rotate(angle)
+                    }
+                }
+                "skewX" => {
+                    let angle = args.first().copied().unwrap_or(0.0).to_radians();
+                    Affine::new([1.0, 0.0, angle.tan(), 1.0, 0.0, 0.0])
+                }
+                "skewY" => {
+                    let angle = args.first().copied().unwrap_or(0.0).to_radians();
+                    Affine::new([1.0, angle.tan(), 0.0, 1.0, 0.0, 0.0])
+                }
+                "matrix" => {
+                    if args.len() >= 6 {
+                        Affine::new([args[0], args[1], args[2], args[3], args[4], args[5]])
+                    } else {
+                        Affine::IDENTITY
+                    }
+                }
+                _ => Affine::IDENTITY,
+            };
+            result *= t;
+        }
+    }
+    result
+}
+
+/// Check if an element should be skipped due to visibility/display settings.
+fn is_element_visible(child: &Node) -> bool {
+    if let Some(disp) = get_node_attribute(child, "display")
+        && disp == "none"
+    {
+        return false;
+    }
+    if let Some(vis) = get_node_attribute(child, "visibility")
+        && (vis == "hidden" || vis == "collapse")
+    {
+        return false;
+    }
+    true
+}
+
+/// Return the largest linear scale factor of an Affine transform.
+fn affine_max_scale(t: &Affine) -> f64 {
+    let c = t.as_coeffs();
+    let sx = c[0].hypot(c[1]);
+    let sy = c[2].hypot(c[3]);
+    sx.max(sy).max(1e-3)
+}
+
+/// Apply a transform and convert SVG user units to millimeters.
+fn transform_points(points: &[Point], transform: &Affine, mm_per_unit: f64) -> Vec<Point> {
+    let scale = Affine::scale_non_uniform(mm_per_unit, mm_per_unit);
+    let combined = scale * *transform;
+    points.iter().map(|p| combined * *p).collect()
+}
+
+fn simplify_mm_points(points: &[Point], eps_mm: f64) -> Vec<Point> {
+    merge_collinear_with_eps(points, eps_mm)
+}
+
+fn child_element_transform(parent_transform: &Affine, child: &Node) -> Affine {
+    match get_node_attribute(child, "transform") {
+        Some(t_str) => *parent_transform * parse_svg_transform(t_str),
+        None => *parent_transform,
+    }
+}
+
+fn local_tolerance_for(transform: &Affine, mm_per_unit: f64, tolerance: f64) -> f64 {
+    let scale_mm = (affine_max_scale(transform) * mm_per_unit).max(1e-3);
+    (tolerance / scale_mm).clamp(0.0005, 0.5)
+}
+
+fn parse_group_node(
+    node: Node,
+    tolerance: f64,
+    parent_transform: Affine,
+    mm_per_unit: f64,
+    defs: &mut std::collections::HashMap<String, BezPath>,
+) -> SvgGroupItem {
     let id = get_node_attribute(&node, "id").unwrap_or("").to_string();
     let is_layer = get_node_attribute(&node, "inkscape:groupmode") == Some("layer")
         || id.to_lowercase().starts_with("layer");
@@ -214,39 +338,129 @@ fn parse_group_node(node: Node, tolerance: f64) -> SvgGroupItem {
     let name = raw_name.to_string();
     let mut group = SvgGroupItem::new(id, name, is_layer);
 
+    // If this group has a transform, combine it with the parent transform
+    let mut this_transform = parent_transform;
+    if let Some(t_str) = get_node_attribute(&node, "transform") {
+        let t = parse_svg_transform(t_str);
+        this_transform = parent_transform * t;
+    }
+    // Flatten Beziers in user units at the target millimeter accuracy (`tolerance`),
+    // even when `viewBox` or group `transform` scales geometry up or down.
+    let local_tol = local_tolerance_for(&this_transform, mm_per_unit, tolerance);
+    let merge_eps = (tolerance * 0.5).clamp(0.015, 0.05);
+
     for child in node.children() {
         if !child.is_element() {
             continue;
         }
 
+        // Skip hidden elements
+        if !is_element_visible(&child) {
+            continue;
+        }
+
         match child.tag_name().name() {
             "g" => {
-                let sub_grp = parse_group_node(child, tolerance);
+                let sub_grp = parse_group_node(child, tolerance, this_transform, mm_per_unit, defs);
                 if sub_grp.total_paths() > 0 || !sub_grp.groups.is_empty() {
                     group.groups.push(sub_grp);
+                }
+            }
+            "defs" => {
+                // Collect named definitions for <use> references
+                for def_child in child.children() {
+                    if !def_child.is_element() {
+                        continue;
+                    }
+                    let def_id = get_node_attribute(&def_child, "id").unwrap_or("").to_string();
+                    if def_id.is_empty() {
+                        continue;
+                    }
+                    match def_child.tag_name().name() {
+                        "path" => {
+                            if let Some(d) = def_child.attribute("d")
+                                && let Ok(bez) = BezPath::from_svg(d)
+                            {
+                                defs.insert(def_id, bez);
+                            }
+                        }
+                        "rect" => {
+                            let x: f64 = parse_length_attr(&def_child, "x").unwrap_or(0.0);
+                            let y: f64 = parse_length_attr(&def_child, "y").unwrap_or(0.0);
+                            let w: f64 = parse_length_attr(&def_child, "width").unwrap_or(0.0);
+                            let h: f64 = parse_length_attr(&def_child, "height").unwrap_or(0.0);
+                            if w > 0.0 && h > 0.0 {
+                                let rect = Rect::new(x, y, x + w, y + h);
+                                defs.insert(def_id, rect.to_path(local_tol));
+                            }
+                        }
+                        "circle" => {
+                            let cx: f64 = parse_length_attr(&def_child, "cx").unwrap_or(0.0);
+                            let cy: f64 = parse_length_attr(&def_child, "cy").unwrap_or(0.0);
+                            let r: f64 = parse_length_attr(&def_child, "r").unwrap_or(0.0);
+                            if r > 0.0 {
+                                defs.insert(def_id, Circle::new(Point::new(cx, cy), r).to_path(local_tol));
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            "use" => {
+                let href = get_node_attribute(&child, "href")
+                    .or_else(|| get_node_attribute(&child, "xlink:href"))
+                    .unwrap_or("")
+                    .trim_start_matches('#');
+                if let Some(bez) = defs.get(href) {
+                    let x = parse_length_attr(&child, "x").unwrap_or(0.0);
+                    let y = parse_length_attr(&child, "y").unwrap_or(0.0);
+                    let elem_transform = child_element_transform(&this_transform, &child);
+                    let use_transform = elem_transform * Affine::translate(Vec2::new(x, y));
+                    let elem_tol = local_tolerance_for(&use_transform, mm_per_unit, tolerance);
+                    for pts in extract_bezpath_subpaths(bez, elem_tol) {
+                        let transformed = simplify_mm_points(&transform_points(&pts, &use_transform, mm_per_unit), merge_eps);
+                        if transformed.len() >= 2 {
+                            let is_closed = transformed.len() >= 3 && transformed.first() == transformed.last();
+                            group.paths.push(SvgPathItem {
+                                id: href.to_string(),
+                                name: format!("Use({})", href),
+                                points: transformed,
+                                is_closed,
+                                selected: true,
+                            });
+                        }
+                    }
                 }
             }
             "path" => {
                 if let Some(d) = child.attribute("d")
                     && let Ok(bez) = BezPath::from_svg(d)
                 {
-                    let subpaths = extract_bezpath_subpaths(&bez, tolerance);
-                    let child_id = child.attribute("id").unwrap_or("").to_string();
-                    let stroke = child.attribute("stroke").map(|s| s.to_string());
-                    for (idx, pts) in subpaths.into_iter().enumerate() {
+                    let elem_transform = child_element_transform(&this_transform, &child);
+                    let elem_tol = local_tolerance_for(&elem_transform, mm_per_unit, tolerance);
+                    let child_id = child.attribute("id").unwrap_or("");
+                    for (idx, pts) in extract_bezpath_subpaths(&bez, elem_tol).into_iter().enumerate() {
+                        let transformed = simplify_mm_points(&transform_points(&pts, &elem_transform, mm_per_unit), merge_eps);
+                        if transformed.len() < 2 {
+                            continue;
+                        }
                         let name = if child_id.is_empty() {
                             format!("Path {}", group.paths.len() + 1)
                         } else if idx == 0 {
-                            child_id.clone()
+                            child_id.to_string()
                         } else {
                             format!("{}-{}", child_id, idx + 1)
                         };
-                        let is_closed = pts.len() >= 3 && pts.first() == pts.last();
+                        let id = if idx == 0 {
+                            child_id.to_string()
+                        } else {
+                            format!("{}-{}", child_id, idx)
+                        };
+                        let is_closed = transformed.len() >= 3 && transformed.first() == transformed.last();
                         group.paths.push(SvgPathItem {
-                            id: if idx == 0 { child_id.clone() } else { format!("{}-{}", child_id, idx) },
+                            id,
                             name,
-                            points: pts,
-                            stroke_color: stroke.clone(),
+                            points: transformed,
                             is_closed,
                             selected: true,
                         });
@@ -254,105 +468,89 @@ fn parse_group_node(node: Node, tolerance: f64) -> SvgGroupItem {
                 }
             }
             "rect" => {
-                let x: f64 = child.attribute("x").and_then(|v| v.parse().ok()).unwrap_or(0.0);
-                let y: f64 = child.attribute("y").and_then(|v| v.parse().ok()).unwrap_or(0.0);
-                let w: f64 = child.attribute("width").and_then(|v| v.parse().ok()).unwrap_or(0.0);
-                let h: f64 = child.attribute("height").and_then(|v| v.parse().ok()).unwrap_or(0.0);
+                let x = parse_length_attr(&child, "x").unwrap_or(0.0);
+                let y = parse_length_attr(&child, "y").unwrap_or(0.0);
+                let w = parse_length_attr(&child, "width").unwrap_or(0.0);
+                let h = parse_length_attr(&child, "height").unwrap_or(0.0);
                 if w > 0.0 && h > 0.0 {
-                    let rect = Rect::new(x, y, x + w, y + h);
-                    let subpaths = extract_bezpath_subpaths(&rect.to_path(tolerance), tolerance);
-                    let child_id = child.attribute("id").unwrap_or("").to_string();
-                    let stroke = child.attribute("stroke").map(|s| s.to_string());
-                    for pts in subpaths {
-                        group.paths.push(SvgPathItem {
-                            id: child_id.clone(),
-                            name: if child_id.is_empty() {
-                                format!("Rectangle {:.1}×{:.1}mm", w, h)
-                            } else {
-                                child_id.clone()
-                            },
-                            points: pts,
-                            stroke_color: stroke.clone(),
-                            is_closed: true,
-                            selected: true,
-                        });
-                    }
+                    let elem_transform = child_element_transform(&this_transform, &child);
+                    let elem_tol = local_tolerance_for(&elem_transform, mm_per_unit, tolerance);
+                    let bez = Rect::new(x, y, x + w, y + h).to_path(elem_tol);
+                    push_shape_subpaths(
+                        &mut group,
+                        &child,
+                        &bez,
+                        elem_tol,
+                        merge_eps,
+                        &elem_transform,
+                        mm_per_unit,
+                        || format!("Rectangle {:.1}×{:.1}mm", w, h),
+                        true,
+                    );
                 }
             }
             "circle" => {
-                let cx: f64 = child.attribute("cx").and_then(|v| v.parse().ok()).unwrap_or(0.0);
-                let cy: f64 = child.attribute("cy").and_then(|v| v.parse().ok()).unwrap_or(0.0);
-                let r: f64 = child.attribute("r").and_then(|v| v.parse().ok()).unwrap_or(0.0);
+                let cx = parse_length_attr(&child, "cx").unwrap_or(0.0);
+                let cy = parse_length_attr(&child, "cy").unwrap_or(0.0);
+                let r = parse_length_attr(&child, "r").unwrap_or(0.0);
                 if r > 0.0 {
-                    let circle = Circle::new(Point::new(cx, cy), r);
-                    let subpaths = extract_bezpath_subpaths(&circle.to_path(tolerance), tolerance);
-                    let child_id = child.attribute("id").unwrap_or("").to_string();
-                    let stroke = child.attribute("stroke").map(|s| s.to_string());
-                    for pts in subpaths {
-                        group.paths.push(SvgPathItem {
-                            id: child_id.clone(),
-                            name: if child_id.is_empty() {
-                                format!("Circle Ø{:.1}mm", r * 2.0)
-                            } else {
-                                child_id.clone()
-                            },
-                            points: pts,
-                            stroke_color: stroke.clone(),
-                            is_closed: true,
-                            selected: true,
-                        });
-                    }
+                    let elem_transform = child_element_transform(&this_transform, &child);
+                    let elem_tol = local_tolerance_for(&elem_transform, mm_per_unit, tolerance);
+                    let bez = Circle::new(Point::new(cx, cy), r).to_path(elem_tol);
+                    push_shape_subpaths(
+                        &mut group,
+                        &child,
+                        &bez,
+                        elem_tol,
+                        merge_eps,
+                        &elem_transform,
+                        mm_per_unit,
+                        || format!("Circle Ø{:.1}mm", r * 2.0),
+                        true,
+                    );
                 }
             }
             "ellipse" => {
-                let cx: f64 = child.attribute("cx").and_then(|v| v.parse().ok()).unwrap_or(0.0);
-                let cy: f64 = child.attribute("cy").and_then(|v| v.parse().ok()).unwrap_or(0.0);
-                let rx: f64 = child.attribute("rx").and_then(|v| v.parse().ok()).unwrap_or(0.0);
-                let ry: f64 = child.attribute("ry").and_then(|v| v.parse().ok()).unwrap_or(0.0);
+                let cx = parse_length_attr(&child, "cx").unwrap_or(0.0);
+                let cy = parse_length_attr(&child, "cy").unwrap_or(0.0);
+                let rx = parse_length_attr(&child, "rx").unwrap_or(0.0);
+                let ry = parse_length_attr(&child, "ry").unwrap_or(0.0);
                 if rx > 0.0 && ry > 0.0 {
-                    let ellipse = Ellipse::new(Point::new(cx, cy), Vec2::new(rx, ry), 0.0);
-                    let subpaths = extract_bezpath_subpaths(&ellipse.to_path(tolerance), tolerance);
-                    let child_id = child.attribute("id").unwrap_or("").to_string();
-                    let stroke = child.attribute("stroke").map(|s| s.to_string());
-                    for pts in subpaths {
-                        group.paths.push(SvgPathItem {
-                            id: child_id.clone(),
-                            name: if child_id.is_empty() {
-                                format!("Ellipse {:.1}×{:.1}mm", rx * 2.0, ry * 2.0)
-                            } else {
-                                child_id.clone()
-                            },
-                            points: pts,
-                            stroke_color: stroke.clone(),
-                            is_closed: true,
-                            selected: true,
-                        });
-                    }
+                    let elem_transform = child_element_transform(&this_transform, &child);
+                    let elem_tol = local_tolerance_for(&elem_transform, mm_per_unit, tolerance);
+                    let bez = Ellipse::new(Point::new(cx, cy), Vec2::new(rx, ry), 0.0).to_path(elem_tol);
+                    push_shape_subpaths(
+                        &mut group,
+                        &child,
+                        &bez,
+                        elem_tol,
+                        merge_eps,
+                        &elem_transform,
+                        mm_per_unit,
+                        || format!("Ellipse {:.1}×{:.1}mm", rx * 2.0, ry * 2.0),
+                        true,
+                    );
                 }
             }
             "line" => {
-                let x1: f64 = child.attribute("x1").and_then(|v| v.parse().ok()).unwrap_or(0.0);
-                let y1: f64 = child.attribute("y1").and_then(|v| v.parse().ok()).unwrap_or(0.0);
-                let x2: f64 = child.attribute("x2").and_then(|v| v.parse().ok()).unwrap_or(0.0);
-                let y2: f64 = child.attribute("y2").and_then(|v| v.parse().ok()).unwrap_or(0.0);
-                let line = Line::new(Point::new(x1, y1), Point::new(x2, y2));
-                let subpaths = extract_bezpath_subpaths(&line.to_path(tolerance), tolerance);
-                let child_id = child.attribute("id").unwrap_or("").to_string();
-                let stroke = child.attribute("stroke").map(|s| s.to_string());
-                for pts in subpaths {
-                    group.paths.push(SvgPathItem {
-                        id: child_id.clone(),
-                        name: if child_id.is_empty() {
-                            "Line".to_string()
-                        } else {
-                            child_id.clone()
-                        },
-                        points: pts,
-                        stroke_color: stroke.clone(),
-                        is_closed: false,
-                        selected: true,
-                    });
-                }
+                let x1 = parse_length_attr(&child, "x1").unwrap_or(0.0);
+                let y1 = parse_length_attr(&child, "y1").unwrap_or(0.0);
+                let x2 = parse_length_attr(&child, "x2").unwrap_or(0.0);
+                let y2 = parse_length_attr(&child, "y2").unwrap_or(0.0);
+                let elem_transform = child_element_transform(&this_transform, &child);
+                let elem_tol = local_tolerance_for(&elem_transform, mm_per_unit, tolerance);
+                let bez = Line::new(Point::new(x1, y1), Point::new(x2, y2)).to_path(elem_tol);
+                push_shape_subpaths(
+                    &mut group,
+                    &child,
+                    &bez,
+                    elem_tol,
+                    merge_eps,
+                    &elem_transform,
+                    mm_per_unit,
+                    || "Line".to_string(),
+                    false,
+                );
             }
             "polyline" | "polygon" => {
                 let is_polygon = child.tag_name().name() == "polygon";
@@ -360,7 +558,7 @@ fn parse_group_node(node: Node, tolerance: f64) -> SvgGroupItem {
                     let coords: Vec<f64> = pts_str
                         .split(|c: char| c.is_whitespace() || c == ',')
                         .filter(|s| !s.is_empty())
-                        .filter_map(|s| s.parse::<f64>().ok())
+                        .filter_map(|s| s.trim().parse::<f64>().ok())
                         .collect();
                     let mut pts = Vec::new();
                     for &[x, y] in coords.as_chunks::<2>().0 {
@@ -374,8 +572,12 @@ fn parse_group_node(node: Node, tolerance: f64) -> SvgGroupItem {
                         pts.push(first);
                     }
                     if pts.len() >= 2 {
+                        let elem_transform = child_element_transform(&this_transform, &child);
+                        let transformed = simplify_mm_points(&transform_points(&pts, &elem_transform, mm_per_unit), merge_eps);
+                        if transformed.len() < 2 {
+                            continue;
+                        }
                         let child_id = child.attribute("id").unwrap_or("").to_string();
-                        let stroke = child.attribute("stroke").map(|s| s.to_string());
                         group.paths.push(SvgPathItem {
                             id: child_id.clone(),
                             name: if child_id.is_empty() {
@@ -387,8 +589,7 @@ fn parse_group_node(node: Node, tolerance: f64) -> SvgGroupItem {
                             } else {
                                 child_id
                             },
-                            points: pts,
-                            stroke_color: stroke,
+                            points: transformed,
                             is_closed: is_polygon,
                             selected: true,
                         });
@@ -400,6 +601,44 @@ fn parse_group_node(node: Node, tolerance: f64) -> SvgGroupItem {
     }
 
     group
+}
+
+#[allow(clippy::too_many_arguments)]
+fn push_shape_subpaths(
+    group: &mut SvgGroupItem,
+    child: &Node,
+    bez: &BezPath,
+    tolerance: f64,
+    merge_eps: f64,
+    transform: &Affine,
+    mm_per_unit: f64,
+    fallback_name: impl FnOnce() -> String,
+    is_closed: bool,
+) {
+    let child_id = child.attribute("id").unwrap_or("").to_string();
+    let default_name = if child_id.is_empty() {
+        fallback_name()
+    } else {
+        child_id.clone()
+    };
+    for pts in extract_bezpath_subpaths(bez, tolerance) {
+        let transformed = simplify_mm_points(&transform_points(&pts, transform, mm_per_unit), merge_eps);
+        if transformed.len() < 2 {
+            continue;
+        }
+        group.paths.push(SvgPathItem {
+            id: child_id.clone(),
+            name: default_name.clone(),
+            points: transformed,
+            is_closed,
+            selected: true,
+        });
+    }
+}
+
+/// Parse a length attribute from an SVG element, supporting units (mm, cm, in, px).
+fn parse_length_attr(child: &Node, attr_name: &str) -> Option<f64> {
+    child.attribute(attr_name).and_then(parse_length)
 }
 
 fn extract_bezpath_subpaths(bez: &BezPath, tolerance: f64) -> Vec<Vec<Point>> {
@@ -437,46 +676,16 @@ fn extract_bezpath_subpaths(bez: &BezPath, tolerance: f64) -> Vec<Vec<Point>> {
         out.push(current_subpath);
     }
 
-    // Merge collinear consecutive points to reduce command count and cutter vibration.
-    // Points that lie on the same straight line as their neighbors are removed,
-    // keeping only the endpoints of each straight run.
-    let merged: Vec<Vec<Point>> = out
-        .into_iter()
-        .map(|subpath| merge_collinear(&subpath))
-        .collect();
-
-    merged
+    out
 }
 
-/// Remove intermediate points that lie on a straight line between their neighbors.
-/// `eps` is the max perpendicular distance (mm) for a point to be considered collinear.
-fn merge_collinear(points: &[Point]) -> Vec<Point> {
-    if points.len() <= 2 {
-        return points.to_vec();
-    }
-
-    const EPS: f64 = 0.02; // 0.02 mm collinearity threshold
-
-    let mut result: Vec<Point> = Vec::new();
-    result.push(points[0]);
-
-    let mut i = 1;
-    while i < points.len() - 1 {
-        let p0 = result.last().unwrap();
-        let p1 = points[i];
-        let p2 = points[i + 1];
-
-        // Cross product magnitude = 2 * area of triangle (p0, p1, p2)
-        // If near zero, p1 is collinear between p0 and p2 -> skip p1
-        let cross = (p1.x - p0.x) * (p2.y - p0.y) - (p1.y - p0.y) * (p2.x - p0.x);
-        if cross.abs() > EPS {
-            result.push(p1);
-        }
-        i += 1;
-    }
-
-    result.push(points[points.len() - 1]);
-    result
+/// Simplify redundant collinear and sub-tolerance points in millimeter space.
+fn merge_collinear_with_eps(points: &[Point], eps: f64) -> Vec<Point> {
+    let curve_pts: Vec<CurvePoint> = points.iter().map(|p| CurvePoint { x: p.x, y: p.y }).collect();
+    simplify_curve_points(&curve_pts, eps)
+        .into_iter()
+        .map(|p| Point::new(p.x, p.y))
+        .collect()
 }
 
 fn parse_length(s: &str) -> Option<f64> {
@@ -488,9 +697,10 @@ fn parse_length(s: &str) -> Option<f64> {
     } else if let Some(val) = s.strip_suffix("in") {
         val.parse::<f64>().ok().map(|v| v * 25.4)
     } else if let Some(val) = s.strip_suffix("px") {
-        val.parse::<f64>().ok().map(|v| v * 0.264583) // 96 DPI
+        val.parse::<f64>().ok().map(|v| v * 0.264583) // 96 DPI -> mm
     } else {
-        s.parse::<f64>().ok().map(|v| v * 0.264583)
+        // Unitless: raw SVG user units. Scaled to mm later via units_per_mm.
+        s.parse::<f64>().ok()
     }
 }
 
@@ -527,7 +737,7 @@ mod tests {
         assert_eq!(doc.selected_paths(), 1); // Only Blue Layer line is active
 
         let mut active = Vec::new();
-        doc.collect_selected_paths(&mut active);
+        doc.root_group.collect_selected_paths(&mut active);
         assert_eq!(active.len(), 1);
 
         // Test invert selection
@@ -535,7 +745,7 @@ mod tests {
         assert_eq!(doc.selected_paths(), 2); // Now only Red Layer (rect + circle) is active
 
         let mut active_after_invert = Vec::new();
-        doc.collect_selected_paths(&mut active_after_invert);
+        doc.root_group.collect_selected_paths(&mut active_after_invert);
         assert_eq!(active_after_invert.len(), 2);
     }
 
@@ -547,7 +757,7 @@ mod tests {
             kurbo::Point::new(1.0, 1.0),
             kurbo::Point::new(2.0, 2.0),
         ];
-        let merged = merge_collinear(&pts);
+        let merged = merge_collinear_with_eps(&pts, 0.02);
         assert_eq!(merged.len(), 2);
         assert_eq!(merged[0], kurbo::Point::new(0.0, 0.0));
         assert_eq!(merged[1], kurbo::Point::new(2.0, 2.0));
@@ -558,7 +768,27 @@ mod tests {
             kurbo::Point::new(2.0, 0.0),
             kurbo::Point::new(2.0, 3.0),
         ];
-        let merged = merge_collinear(&pts);
+        let merged = merge_collinear_with_eps(&pts, 0.02);
+        assert_eq!(merged.len(), 3);
+
+        // Sharp 90° corner with short 0.1 mm legs: cross = 0.01 < EPS(0.02),
+        // but normalized perp_dist = 0.0707 > EPS, so the corner is KEPT.
+        let pts = vec![
+            kurbo::Point::new(0.0, 0.0),
+            kurbo::Point::new(0.1, 0.0),
+            kurbo::Point::new(0.1, 0.1),
+        ];
+        let merged = merge_collinear_with_eps(&pts, 0.02);
+        assert_eq!(merged.len(), 3);
+
+        // 180° fold-back where p0 == p2: dist_p0_p2 == 0, so p1 is kept
+        // (the path goes out and back, which is a valid cut).
+        let pts = vec![
+            kurbo::Point::new(0.0, 0.0),
+            kurbo::Point::new(5.0, 0.0),
+            kurbo::Point::new(0.0, 0.0),
+        ];
+        let merged = merge_collinear_with_eps(&pts, 0.02);
         assert_eq!(merged.len(), 3);
 
         // Two points: unchanged
@@ -566,17 +796,87 @@ mod tests {
             kurbo::Point::new(0.0, 0.0),
             kurbo::Point::new(5.0, 5.0),
         ];
-        let merged = merge_collinear(&pts);
+        let merged = merge_collinear_with_eps(&pts, 0.02);
         assert_eq!(merged.len(), 2);
 
         // Single point: unchanged
         let pts = vec![kurbo::Point::new(1.0, 1.0)];
-        let merged = merge_collinear(&pts);
+        let merged = merge_collinear_with_eps(&pts, 0.02);
         assert_eq!(merged.len(), 1);
 
         // Empty: unchanged
         let pts: Vec<kurbo::Point> = vec![];
-        let merged = merge_collinear(&pts);
+        let merged = merge_collinear_with_eps(&pts, 0.02);
         assert_eq!(merged.len(), 0);
+    }
+
+    #[test]
+    fn test_viewbox_width_height_scales_to_physical_mm() {
+        let svg = r#"<svg xmlns="http://www.w3.org/2000/svg" width="100mm" height="50mm" viewBox="0 0 1000 500">
+            <rect x="0" y="0" width="1000" height="500"/>
+        </svg>"#;
+        let doc = parse_svg(svg, 0.025).expect("SVG should parse");
+        assert_eq!(doc.paths.len(), 1);
+        let max_x = doc.paths[0].iter().map(|p| p.x).fold(0.0_f64, f64::max);
+        let max_y = doc.paths[0].iter().map(|p| p.y).fold(0.0_f64, f64::max);
+        assert!((max_x - 100.0).abs() < 1e-3, "expected 100mm width, got {}", max_x);
+        assert!((max_y - 50.0).abs() < 1e-3, "expected 50mm height, got {}", max_y);
+    }
+
+    #[test]
+    fn test_element_level_transform_is_applied() {
+        let svg = r#"<svg xmlns="http://www.w3.org/2000/svg" width="100mm" height="100mm" viewBox="0 0 100 100">
+            <path transform="translate(15, 25) scale(2)" d="M 0 0 L 10 0 L 10 10"/>
+        </svg>"#;
+        let doc = parse_svg(svg, 0.025).expect("SVG should parse");
+        assert_eq!(doc.paths.len(), 1);
+        assert!((doc.paths[0][0].x - 15.0).abs() < 1e-6);
+        assert!((doc.paths[0][0].y - 25.0).abs() < 1e-6);
+        assert!((doc.paths[0][2].x - 35.0).abs() < 1e-6);
+        assert!((doc.paths[0][2].y - 45.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn test_inkscape_compound_text_path_with_group_translate() {
+        let svg = include_str!("../samples/jai_ganesh.svg");
+
+        let doc = parse_svg(svg, 0.025).expect("Inkscape compound SVG should parse");
+        assert_eq!(doc.paths.len(), 11, "expected 11 glyph/hole subpaths in JAI GANESH");
+
+        let mut min_x = f64::MAX;
+        let mut min_y = f64::MAX;
+        let mut max_x = f64::MIN;
+        let mut max_y = f64::MIN;
+        for p in doc.paths.iter().flatten() {
+            min_x = min_x.min(p.x);
+            min_y = min_y.min(p.y);
+            max_x = max_x.max(p.x);
+            max_y = max_y.max(p.y);
+        }
+        assert!(min_x.abs() < 0.05 && min_y.abs() < 0.05, "expected origin near (0,0), got ({}, {})", min_x, min_y);
+        assert!((max_x - min_x - 112.11305).abs() < 0.1, "unexpected width {}", max_x - min_x);
+        assert!((max_y - min_y - 15.112773).abs() < 0.1, "unexpected height {}", max_y - min_y);
+
+        let endpoints: Vec<(CurvePoint, CurvePoint)> = doc
+            .paths
+            .iter()
+            .map(|p| {
+                let s = p.first().unwrap();
+                let e = p.last().unwrap();
+                (CurvePoint { x: s.x, y: s.y }, CurvePoint { x: e.x, y: e.y })
+            })
+            .collect();
+        let mut builder = crate::hpgl::HpglBuilder::new();
+        for idx in crate::hpgl::order_path_indices(&endpoints) {
+            let pts: Vec<CurvePoint> = doc.paths[idx]
+                .iter()
+                .map(|p| CurvePoint { x: p.x, y: p.y })
+                .collect();
+            builder.cut_curve(&simplify_curve_points(&pts, 0.025));
+        }
+        let hpgl = builder.finish();
+        assert!(hpgl.starts_with("IN;PA;PU;"));
+        assert!(hpgl.ends_with("PU0,0;PG;"));
+        assert!(!hpgl.contains("VS") && !hpgl.contains("FS") && !hpgl.contains("SP"));
     }
 }
