@@ -210,15 +210,11 @@ cmd_run() {
 
     local target_bin
     if [[ "${mode}" == "debug" ]]; then
+        cmd_build --debug
         target_bin="${PROJECT_ROOT}/target/debug/redsail-cutter"
-        if [[ ! -x "${target_bin}" ]]; then
-            cmd_build --debug
-        fi
     else
+        cmd_build --release
         target_bin="${PROJECT_ROOT}/target/release/redsail-cutter"
-        if [[ ! -x "${target_bin}" ]]; then
-            cmd_build --release
-        fi
     fi
 
     if [[ $# -eq 0 ]]; then

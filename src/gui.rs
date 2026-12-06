@@ -888,6 +888,8 @@ pub struct RedsailGuiApp {
     // since they use different axis controls.
     canvas_cache: Option<TransformedOutput>,
     machine_cache: Option<TransformedOutput>,
+    canvas_blade_cache: Option<TransformedOutput>,
+    machine_blade_cache: Option<TransformedOutput>,
     transform_dirty: bool,
 }
 
@@ -1314,7 +1316,7 @@ impl Default for RedsailGuiApp {
             doc_nest_opts: Vec::new(),
             file_picker_tx,
             file_picker_rx,
-            blade_offset: 0.0,
+            blade_offset: 0.25,
             flatten_tolerance: 0.025,
             panel_speed_mms: 150,
             machine_speed_mms: 90,
@@ -1404,6 +1406,8 @@ impl Default for RedsailGuiApp {
             confirm_action: None,
             canvas_cache: None,
             machine_cache: None,
+            canvas_blade_cache: None,
+            machine_blade_cache: None,
             transform_dirty: true,
         };
 
@@ -2132,6 +2136,15 @@ impl RedsailGuiApp {
             }
             self.canvas_cache = Some(canvas);
             self.machine_cache = Some(machine);
+            if self.blade_offset > 0.005 {
+                let c_blade = self.preview_compensated_output(self.canvas_cache.as_ref().unwrap());
+                let m_blade = self.preview_compensated_output(self.machine_cache.as_ref().unwrap());
+                self.canvas_blade_cache = Some(c_blade);
+                self.machine_blade_cache = Some(m_blade);
+            } else {
+                self.canvas_blade_cache = None;
+                self.machine_blade_cache = None;
+            }
             self.transform_dirty = false;
         }
     }
@@ -2375,6 +2388,44 @@ impl RedsailGuiApp {
         )
     }
 
+    /// Apply plotter curve simplification + drag-knife blade offset compensation to a machine-space polyline.
+    fn compensate_path_for_machine(
+        &self,
+        raw_path: &[kurbo::Point],
+        compensator: &BladeCompensator,
+    ) -> Vec<kurbo::Point> {
+        let simplify_eps = self.flatten_tolerance.max(DEFAULT_PLOTTER_SIMPLIFY_MM);
+        let raw_curve: Vec<CurvePoint> = raw_path
+            .iter()
+            .map(|pt| CurvePoint { x: pt.x, y: pt.y })
+            .collect();
+        let simplified: Vec<kurbo::Point> = simplify_curve_points(&raw_curve, simplify_eps)
+            .into_iter()
+            .map(|pt| kurbo::Point::new(pt.x, pt.y))
+            .collect();
+        compensator.process_path(&simplified)
+    }
+
+    /// Return a preview copy of `machine` with blade offset overcuts and corner swivel arcs applied.
+    fn preview_compensated_output(&self, machine: &TransformedOutput) -> TransformedOutput {
+        if self.blade_offset <= 0.005 {
+            return machine.clone();
+        }
+        let compensator = BladeCompensator::new(self.blade_offset);
+        TransformedOutput {
+            active_paths: machine
+                .active_paths
+                .iter()
+                .map(|p| self.compensate_path_for_machine(p, &compensator))
+                .collect(),
+            inactive_paths: machine.inactive_paths.clone(),
+            weeding_box: machine
+                .weeding_box
+                .as_ref()
+                .map(|w| self.compensate_path_for_machine(w, &compensator)),
+        }
+    }
+
     fn generate_hpgl_from_output(
         &self,
         output: &TransformedOutput,
@@ -2400,17 +2451,8 @@ impl RedsailGuiApp {
         let mut builder = HpglBuilder::new();
         let mut total_points = 0;
 
-        let simplify_eps = self.flatten_tolerance.max(DEFAULT_PLOTTER_SIMPLIFY_MM);
         let emit_path = |builder: &mut HpglBuilder, raw_path: &[kurbo::Point]| -> usize {
-            let raw_curve: Vec<CurvePoint> = raw_path
-                .iter()
-                .map(|pt| CurvePoint { x: pt.x, y: pt.y })
-                .collect();
-            let simplified: Vec<kurbo::Point> = simplify_curve_points(&raw_curve, simplify_eps)
-                .into_iter()
-                .map(|pt| kurbo::Point::new(pt.x, pt.y))
-                .collect();
-            let compensated = compensator.process_path(&simplified);
+            let compensated = self.compensate_path_for_machine(raw_path, &compensator);
             if compensated.is_empty() {
                 return 0;
             }
@@ -2616,7 +2658,8 @@ impl RedsailGuiApp {
         match self.generate_current_hpgl() {
             Ok((hpgl, pts)) => {
                 self.log(format!(
-                    "Generated HP-GL (PA mode): {} bytes, {} cutter points.",
+                    "Generated HP-GL (PA mode, blade offset {:.2} mm): {} bytes, {} cutter points.",
+                    self.blade_offset,
                     hpgl.len(),
                     pts
                 ));
@@ -3131,7 +3174,7 @@ impl RedsailGuiApp {
                                 "Preview Raw Machine HP-GL",
                             )
                             .on_hover_text(
-                                "Preview exact Machine HP-GL orientation (Flip X / Flip Y / Swap) on the canvas",
+                                "Preview exact Machine HP-GL orientation (Flip X / Flip Y / Swap) and blade offset swivel arcs on canvas",
                             );
                             ui.add_space(4.0);
                             dot_checkbox(
@@ -4832,10 +4875,35 @@ impl RedsailGuiApp {
                         .step_by(0.05)
                         .text("Blade Offset (mm)"),
                 )
+                .on_hover_text("Drag-knife tip caster distance: 0.25 mm for standard 45° blades, 0.30–0.45 mm for 60° blades. Adds corner overcut + circular swivel arcs.")
                 .changed()
             {
                 self.transform_dirty = true;
             }
+
+            ui.horizontal(|ui| {
+                for &(label, val) in &[("Off", 0.0), ("0.25", 0.25), ("0.45", 0.45), ("0.60", 0.60)] {
+                    let active = (self.blade_offset - val).abs() < 0.01;
+                    let btn = egui::Button::new(egui::RichText::new(label).size(10.5).color(
+                        if active {
+                            palette.on_accent
+                        } else {
+                            palette.text_primary
+                        },
+                    ))
+                    .fill(if active {
+                        palette.accent
+                    } else {
+                        palette.button_bg
+                    })
+                    .corner_radius(egui::CornerRadius::same(5));
+                    if ui.add_sized([46.0, 22.0], btn).clicked() {
+                        self.blade_offset = val;
+                        self.transform_dirty = true;
+                    }
+                }
+            });
+            ui.add_space(3.0);
 
             if ui
                 .add(
@@ -5467,7 +5535,11 @@ impl RedsailGuiApp {
 
                 self.ensure_transform_computed();
                 let output = if self.preview_machine_axes {
-                    self.machine_cache.as_ref().unwrap().clone()
+                    self.machine_blade_cache
+                        .as_ref()
+                        .or(self.machine_cache.as_ref())
+                        .unwrap()
+                        .clone()
                 } else {
                     self.canvas_cache.as_ref().unwrap().clone()
                 };
@@ -5604,6 +5676,7 @@ impl RedsailGuiApp {
                 let inactive_stroke = Stroke::new(1.0_f32, palette.path_inactive);
                 let active_stroke = Stroke::new(1.9_f32, palette.path_active);
                 let box_stroke = Stroke::new(1.8_f32, palette.weeding_box);
+                let blade_stroke = Stroke::new(1.25_f32, palette.warning);
 
                 let mut snap_polylines: Vec<Vec<Pos2>> = Vec::new();
 
@@ -5714,6 +5787,29 @@ impl RedsailGuiApp {
                             }
                         }
 
+                        if is_active && let Some(blade_out) = &self.canvas_blade_cache {
+                            for path in &blade_out.active_paths {
+                                let screen_pts: Vec<Pos2> = path
+                                    .iter()
+                                    .map(|pt| to_screen(kurbo::Point::new(x_cursor + pt.x, pt.y)))
+                                    .collect();
+                                for pair in screen_pts.windows(2) {
+                                    if canvas_rect.contains(pair[0]) || canvas_rect.contains(pair[1]) {
+                                        painter.line_segment([pair[0], pair[1]], blade_stroke);
+                                    }
+                                }
+                            }
+                            if let Some(wbox) = &blade_out.weeding_box {
+                                let screen_pts: Vec<Pos2> = wbox
+                                    .iter()
+                                    .map(|pt| to_screen(kurbo::Point::new(x_cursor + pt.x, pt.y)))
+                                    .collect();
+                                for pair in screen_pts.windows(2) {
+                                    painter.line_segment([pair[0], pair[1]], blade_stroke);
+                                }
+                            }
+                        }
+
                         if is_active && let Some(wbox) = &output.weeding_box {
                             for pair in wbox.windows(2) {
                                 let p0 = to_screen(kurbo::Point::new(
@@ -5765,6 +5861,25 @@ impl RedsailGuiApp {
                         }
                         if self.measure_mode {
                             snap_polylines.push(screen_pts);
+                        }
+                    }
+
+                    if !preview_machine && let Some(blade_out) = &self.canvas_blade_cache {
+                        for path in &blade_out.active_paths {
+                            let screen_pts: Vec<Pos2> =
+                                path.iter().map(|&pt| to_screen(pt)).collect();
+                            for pair in screen_pts.windows(2) {
+                                if canvas_rect.contains(pair[0]) || canvas_rect.contains(pair[1]) {
+                                    painter.line_segment([pair[0], pair[1]], blade_stroke);
+                                }
+                            }
+                        }
+                        if let Some(wbox) = &blade_out.weeding_box {
+                            let screen_pts: Vec<Pos2> =
+                                wbox.iter().map(|&pt| to_screen(pt)).collect();
+                            for pair in screen_pts.windows(2) {
+                                painter.line_segment([pair[0], pair[1]], blade_stroke);
+                            }
                         }
                     }
 
@@ -6966,5 +7081,37 @@ mod tests {
             app.status_log.iter().any(|l| l.starts_with("[HP-GL] IN;PA;PU;")),
             "expected HP-GL command lines in console log"
         );
+    }
+
+    #[test]
+    fn test_default_blade_offset_and_machine_preview_swivel_arcs() {
+        let mut app = RedsailGuiApp::default();
+        assert!((app.blade_offset - 0.25).abs() < 1e-6);
+
+        app.add_svg_content(EMBEDDED_TEST_CUT_SVG, "test_cut.svg", None);
+        app.ensure_transform_computed();
+        let canvas = app.canvas_cache.as_ref().unwrap();
+        let machine = app.machine_cache.as_ref().unwrap();
+        let canvas_blade = app.canvas_blade_cache.as_ref().unwrap();
+        let machine_blade = app.machine_blade_cache.as_ref().unwrap();
+
+        assert!(
+            canvas_blade.active_paths[0].len() > canvas.active_paths[0].len(),
+            "canvas blade preview ({} pts) should include corner swivel arcs beyond design path ({} pts)",
+            canvas_blade.active_paths[0].len(),
+            canvas.active_paths[0].len()
+        );
+        assert!(
+            machine_blade.active_paths[0].len() > machine.active_paths[0].len(),
+            "machine blade preview ({} pts) should include corner swivel arcs beyond raw machine path ({} pts)",
+            machine_blade.active_paths[0].len(),
+            machine.active_paths[0].len()
+        );
+
+        app.blade_offset = 0.0;
+        app.transform_dirty = true;
+        app.ensure_transform_computed();
+        assert!(app.canvas_blade_cache.is_none());
+        assert!(app.machine_blade_cache.is_none());
     }
 }

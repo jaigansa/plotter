@@ -70,32 +70,32 @@ enum Commands {
         normalize_origin: bool,
 
         /// Disable auto-zero origin
-        #[arg(long, action = ArgAction::SetFalse)]
-        no_normalize_origin: Option<bool>,
+        #[arg(long, default_value_t = false, action = ArgAction::SetTrue)]
+        no_normalize_origin: bool,
 
         /// Flip Y axis (SVG down to cutter standard)
         #[arg(long, default_value_t = true, action = ArgAction::SetTrue)]
         flip_y: bool,
 
         /// Disable flip Y
-        #[arg(long, action = ArgAction::SetFalse)]
-        no_flip_y: Option<bool>,
+        #[arg(long, default_value_t = false, action = ArgAction::SetTrue)]
+        no_flip_y: bool,
 
         /// Swap X and Y axes to match Redsail carriage and feed orientation
         #[arg(long, default_value_t = true, action = ArgAction::SetTrue)]
         swap_xy: bool,
 
         /// Disable swap X/Y
-        #[arg(long, action = ArgAction::SetFalse)]
-        no_swap_xy: Option<bool>,
+        #[arg(long, default_value_t = false, action = ArgAction::SetTrue)]
+        no_swap_xy: bool,
 
         /// Cut an outer weeding box rectangle around the artwork
         #[arg(long, default_value_t = true, action = ArgAction::SetTrue)]
         weeding_box: bool,
 
         /// Disable weeding box
-        #[arg(long, action = ArgAction::SetFalse)]
-        no_weeding_box: Option<bool>,
+        #[arg(long, default_value_t = false, action = ArgAction::SetTrue)]
+        no_weeding_box: bool,
 
         /// Margin around artwork for the weeding box in mm
         #[arg(long, default_value_t = 5.0)]
@@ -153,32 +153,32 @@ enum Commands {
         normalize_origin: bool,
 
         /// Disable auto-zero origin
-        #[arg(long, action = ArgAction::SetFalse)]
-        no_normalize_origin: Option<bool>,
+        #[arg(long, default_value_t = false, action = ArgAction::SetTrue)]
+        no_normalize_origin: bool,
 
         /// Flip Y axis
         #[arg(long, default_value_t = true, action = ArgAction::SetTrue)]
         flip_y: bool,
 
         /// Disable flip Y
-        #[arg(long, action = ArgAction::SetFalse)]
-        no_flip_y: Option<bool>,
+        #[arg(long, default_value_t = false, action = ArgAction::SetTrue)]
+        no_flip_y: bool,
 
         /// Swap X and Y axes to match Redsail carriage and feed orientation
         #[arg(long, default_value_t = true, action = ArgAction::SetTrue)]
         swap_xy: bool,
 
         /// Disable swap X/Y
-        #[arg(long, action = ArgAction::SetFalse)]
-        no_swap_xy: Option<bool>,
+        #[arg(long, default_value_t = false, action = ArgAction::SetTrue)]
+        no_swap_xy: bool,
 
         /// Cut an outer weeding box rectangle
         #[arg(long, default_value_t = true, action = ArgAction::SetTrue)]
         weeding_box: bool,
 
         /// Disable weeding box
-        #[arg(long, action = ArgAction::SetFalse)]
-        no_weeding_box: Option<bool>,
+        #[arg(long, default_value_t = false, action = ArgAction::SetTrue)]
+        no_weeding_box: bool,
 
         /// Margin around artwork for the weeding box in mm
         #[arg(long, default_value_t = 5.0)]
@@ -272,11 +272,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 blade_offset,
                 tolerance,
                 scale,
-                normalize_origin && no_normalize_origin.is_none(),
-                flip_y && no_flip_y.is_none(),
-                swap_xy && no_swap_xy.is_none(),
+                normalize_origin && !no_normalize_origin,
+                flip_y && !no_flip_y,
+                swap_xy && !no_swap_xy,
                 max_cut_width,
-                weeding_box && no_weeding_box.is_none(),
+                weeding_box && !no_weeding_box,
                 weeding_margin,
             )?;
 
@@ -315,11 +315,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 blade_offset,
                 tolerance,
                 scale,
-                normalize_origin && no_normalize_origin.is_none(),
-                flip_y && no_flip_y.is_none(),
-                swap_xy && no_swap_xy.is_none(),
+                normalize_origin && !no_normalize_origin,
+                flip_y && !no_flip_y,
+                swap_xy && !no_swap_xy,
                 max_cut_width,
-                weeding_box && no_weeding_box.is_none(),
+                weeding_box && !no_weeding_box,
                 weeding_margin,
             )?;
 
@@ -522,17 +522,19 @@ fn generate_hpgl(
                 let x = if normalize_origin {
                     (pt.x - min_x) + base_offset
                 } else {
-                    pt.x + extra_offset
+                    (pt.x + base_offset).max(margin_mm)
                 };
 
                 let y = if flip_y {
-                    // Mirror within the document's Y range: min_y + (max_y - pt.y)
-                    // preserves min_y so the flipped origin stays anchored.
-                    (min_y + max_y - pt.y) + base_offset
+                    if normalize_origin {
+                        (max_y - pt.y) + base_offset
+                    } else {
+                        (min_y + max_y - pt.y + base_offset).max(margin_mm)
+                    }
                 } else if normalize_origin {
                     (pt.y - min_y) + base_offset
                 } else {
-                    pt.y + extra_offset
+                    (pt.y + base_offset).max(margin_mm)
                 };
 
                 // NOTE: swap_xy is NOT applied here. Axis swap is performed at
@@ -636,4 +638,23 @@ fn generate_hpgl(
 
     println!("Prepared {} compensated cutter points (including weeding box).", total_points);
     Ok(builder.finish())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_cli_hpgl_keeps_positive_margin_for_blade_offset_overcuts() {
+        let svg = r#"<svg xmlns="http://www.w3.org/2000/svg" width="20mm" height="20mm" viewBox="0 0 20 20">
+            <rect x="0" y="0" width="10" height="10" fill="none" stroke="black"/>
+        </svg>"#;
+        let hpgl_off = generate_hpgl(svg, 0.0, 0.025, 1.0, true, true, true, 600.0, false, 5.0).unwrap();
+        let hpgl_on = generate_hpgl(svg, 0.25, 0.025, 1.0, true, true, true, 600.0, false, 5.0).unwrap();
+
+        let body = hpgl_on.replace("PU0,0;", "");
+        assert!(hpgl_on.len() > hpgl_off.len(), "blade offset should emit corner overcut and swivel points");
+        assert!(!body.contains("PD0,"), "blade offset overcut must not clamp X at 0: {}", body);
+        assert!(!body.contains(",0;"), "blade offset overcut must not clamp Y at 0: {}", body);
+    }
 }
