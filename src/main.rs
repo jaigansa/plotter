@@ -3,6 +3,7 @@ mod cut_validation;
 mod device;
 mod gui;
 mod hpgl;
+mod nesting;
 mod svg_parser;
 
 use clap::{Parser, Subcommand, ArgAction};

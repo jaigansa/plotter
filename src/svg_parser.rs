@@ -62,6 +62,18 @@ impl SvgGroupItem {
         }
     }
 
+    /// Recursively collect selected paths paired with `is_closed`.
+    pub fn collect_selected_with_closed(&self, out: &mut Vec<(Vec<Point>, bool)>) {
+        for path in &self.paths {
+            if path.selected && path.points.len() >= 2 {
+                out.push((path.points.clone(), path.is_closed));
+            }
+        }
+        for grp in &self.groups {
+            grp.collect_selected_with_closed(out);
+        }
+    }
+
     /// Recursively select or deselect all children
     pub fn set_selected_recursive(&mut self, sel: bool) {
         self.selected = sel;
@@ -74,6 +86,7 @@ impl SvgGroupItem {
     }
 
     /// Recursively invert selection of all children
+    #[cfg(test)]
     pub fn invert_selected_recursive(&mut self) {
         self.selected = !self.selected;
         for path in &mut self.paths {
@@ -130,6 +143,7 @@ impl SvgDocument {
         self.root_group.set_selected_recursive(sel);
     }
 
+    #[cfg(test)]
     pub fn invert_selected_recursive(&mut self) {
         self.root_group.invert_selected_recursive();
         self.selected = self.root_group.selected_paths() > 0;
@@ -146,6 +160,133 @@ impl SvgDocument {
             0
         }
     }
+
+    /// Collect selected paths paired with `is_closed`.
+    pub fn collect_selected_with_closed(&self, out: &mut Vec<(Vec<Point>, bool)>) {
+        if self.selected {
+            self.root_group.collect_selected_with_closed(out);
+        }
+    }
+}
+
+/// A self-contained shape cluster extracted from an SVG document (outer path + interior holes).
+#[derive(Debug, Clone)]
+pub struct ExtractedShapeCluster {
+    pub label: String,
+    pub paths: Vec<(Vec<Point>, bool)>,
+}
+
+/// Partition selected paths into independent shape clusters so interior holes (e.g., letter "O")
+/// remain attached to their enclosing outer boundary when splitting an SVG for nesting.
+pub fn extract_shape_clusters(
+    paths: &[(Vec<Point>, bool)],
+    base_label: &str,
+) -> Vec<ExtractedShapeCluster> {
+    if paths.is_empty() {
+        return Vec::new();
+    }
+
+    struct BboxInfo {
+        idx: usize,
+        min_x: f64,
+        min_y: f64,
+        max_x: f64,
+        max_y: f64,
+        area: f64,
+        is_closed: bool,
+    }
+
+    let infos: Vec<BboxInfo> = paths
+        .iter()
+        .enumerate()
+        .filter(|(_, (pts, _))| pts.len() >= 2)
+        .map(|(idx, (pts, is_closed))| {
+            let mut min_x = f64::MAX;
+            let mut min_y = f64::MAX;
+            let mut max_x = f64::MIN;
+            let mut max_y = f64::MIN;
+            for p in pts {
+                min_x = min_x.min(p.x);
+                min_y = min_y.min(p.y);
+                max_x = max_x.max(p.x);
+                max_y = max_y.max(p.y);
+            }
+            let area = (max_x - min_x).max(0.0) * (max_y - min_y).max(0.0);
+            BboxInfo {
+                idx,
+                min_x,
+                min_y,
+                max_x,
+                max_y,
+                area,
+                is_closed: *is_closed,
+            }
+        })
+        .collect();
+
+    // Sort indices largest-bbox-area first so outer boundaries come before their holes.
+    let mut order: Vec<usize> = (0..infos.len()).collect();
+    order.sort_by(|&a, &b| {
+        infos[b]
+            .area
+            .partial_cmp(&infos[a].area)
+            .unwrap_or(std::cmp::Ordering::Equal)
+    });
+
+    let mut clusters: Vec<(BboxInfo, Vec<(Vec<Point>, bool)>)> = Vec::new();
+    for info_idx in order {
+        let info = &infos[info_idx];
+        let (pts, is_closed) = &paths[info.idx];
+        let sample = pts[0];
+
+        // Attach strictly contained closed inner loops (or interior details) to their smallest enclosing outer shape.
+        let parent = clusters
+            .iter()
+            .enumerate()
+            .filter(|(_, (outer, _))| {
+                outer.is_closed
+                    && info.area < outer.area
+                    && info.min_x >= outer.min_x - 1e-4
+                    && info.max_x <= outer.max_x + 1e-4
+                    && info.min_y >= outer.min_y - 1e-4
+                    && info.max_y <= outer.max_y + 1e-4
+            })
+            .min_by(|(_, (a, _)), (_, (b, _))| {
+                a.area
+                    .partial_cmp(&b.area)
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            })
+            .map(|(c_idx, _)| c_idx);
+
+        if let Some(c_idx) = parent
+            && crate::nesting::point_in_polygon(sample, &clusters[c_idx].1[0].0)
+        {
+            clusters[c_idx].1.push((pts.clone(), *is_closed));
+            continue;
+        }
+
+        clusters.push((
+            BboxInfo {
+                idx: info.idx,
+                min_x: info.min_x,
+                min_y: info.min_y,
+                max_x: info.max_x,
+                max_y: info.max_y,
+                area: info.area,
+                is_closed: info.is_closed,
+            },
+            vec![(pts.clone(), *is_closed)],
+        ));
+    }
+
+    clusters
+        .into_iter()
+        .enumerate()
+        .map(|(i, (_, cluster_paths))| ExtractedShapeCluster {
+            label: format!("{} #{}", base_label, i + 1),
+            paths: cluster_paths,
+        })
+        .collect()
 }
 
 pub fn parse_svg(svg_content: &str, tolerance_mm: f64) -> Result<SvgDocument, String> {
@@ -878,5 +1019,23 @@ mod tests {
         assert!(hpgl.starts_with("IN;PA;PU;"));
         assert!(hpgl.ends_with("PU0,0;PG;"));
         assert!(!hpgl.contains("VS") && !hpgl.contains("FS") && !hpgl.contains("SP"));
+    }
+
+    #[test]
+    fn test_extract_shape_clusters_keeps_holes_with_outer_and_splits_disjoint() {
+        let svg = r#"<svg xmlns="http://www.w3.org/2000/svg" width="100mm" height="50mm" viewBox="0 0 100 50">
+            <rect x="0" y="0" width="30" height="30"/>
+            <rect x="8" y="8" width="14" height="14"/>
+            <rect x="50" y="0" width="20" height="20"/>
+        </svg>"#;
+        let doc = parse_svg(svg, 0.025).unwrap();
+        let mut selected = Vec::new();
+        doc.collect_selected_with_closed(&mut selected);
+        assert_eq!(selected.len(), 3);
+
+        let clusters = extract_shape_clusters(&selected, "part");
+        assert_eq!(clusters.len(), 2, "inner hole must stay grouped with outer rect");
+        assert_eq!(clusters[0].paths.len(), 2);
+        assert_eq!(clusters[1].paths.len(), 1);
     }
 }
