@@ -9,6 +9,7 @@ serialport = "4.6"
 roxmltree = "0.20"
 kurbo = "0.11"
 eframe = "0.31"
+rfd = "0.15"
 
 # eguidev: AI-assisted egui development tooling (Playwright for egui).
 # Enable with: cargo build --features eguidev

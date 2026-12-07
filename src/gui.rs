@@ -2193,31 +2193,20 @@ impl RedsailGuiApp {
         let tx = self.file_picker_tx.clone();
         let repaint_ctx = self.repaint_ctx.clone();
         std::thread::spawn(move || {
-            let output = std::process::Command::new("zenity")
-                .env("GDK_BACKEND", "x11") // Bypass Wayland portal parent window association deadlock on Hyprland
-                .arg("--file-selection")
-                .arg("--multiple")
-                .arg("--separator=|")
-                .arg("--file-filter=SVG Files (*.svg) | *.svg *.SVG")
-                .arg("--title=Select SVG Cut Files")
-                .output();
-            if let Ok(out) = output
-                && out.status.success()
+            let picked = rfd::FileDialog::new()
+                .add_filter("SVG Files", &["svg", "SVG"])
+                .set_title("Select SVG Cut Files")
+                .pick_files();
+
+            if let Some(paths) = picked
+                && !paths.is_empty()
             {
-                let stdout = String::from_utf8_lossy(&out.stdout);
-                let paths: Vec<PathBuf> = stdout
-                    .trim()
-                    .split('|')
-                    .filter(|s| !s.trim().is_empty())
-                    .map(|s| PathBuf::from(s.trim()))
-                    .collect();
-                if !paths.is_empty() {
-                    let _ = tx.send(paths);
-                    if let Some(ctx) = repaint_ctx.get() {
-                        ctx.request_repaint();
-                    }
+                let _ = tx.send(paths);
+                if let Some(ctx) = repaint_ctx.get() {
+                    ctx.request_repaint();
                 }
             }
+            // None/empty means the dialog was cancelled or no backend was available.
         });
     }
 
